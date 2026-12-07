@@ -54,6 +54,9 @@ mod win {
         }
     }
     fn test(volume:&str,confirm:bool)->Result<()> {
+        with_shadow(volume,confirm,|path,id| {let _=id; crate::analysis::snapshot_bitmap(path).context("snapshot raw read / bitmap probe")})
+    }
+    pub(super) fn with_shadow(volume:&str,confirm:bool,operation:impl FnOnce(&str,&str)->Result<()>)->Result<()> {
         ensure!(confirm,"test creates a temporary VSS snapshot; repeat with --confirm-snapshot");
         let b=volume.as_bytes();
         ensure!(b.len()==2 && b[0].is_ascii_alphabetic() && b[1]==b':',"use a drive letter such as C:");
@@ -75,12 +78,12 @@ mod win {
             ensure!(shadow_path(&path),"unexpected snapshot device path");
             println!("--- Snapshot bitmap ---");
             println!("Snapshot device: {path}");
-            crate::analysis::snapshot_bitmap(&path).context("snapshot raw read / bitmap probe")?;
+            operation(&path,&shadow.id)?;
             Ok(())
         })();
         let cleanup=shadow.remove();
         match (probe,cleanup) {
-            (Ok(()),Ok(()))=>{println!("VSS diagnostic PASS (volume read/bitmap only; not a backup)");Ok(())},
+            (Ok(()),Ok(()))=>{println!("VSS operation and cleanup PASS");Ok(())},
             (Err(e),Ok(()))=>Err(e),
             (Ok(()),Err(e))=>Err(e.context("snapshot cleanup failed")),
             (Err(e),Err(c))=>Err(e.context(format!("snapshot cleanup also failed: {c:#}"))),
@@ -100,3 +103,6 @@ mod win {
         }
     }
 }
+
+#[cfg(windows)]
+pub(crate) fn with_shadow(volume:&str,operation:impl FnOnce(&str,&str)->Result<()>)->Result<()> {win::with_shadow(volume,true,operation)}
