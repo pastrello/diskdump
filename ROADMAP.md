@@ -18,3 +18,5 @@
 
 - 0.3.4 validated in Windows/XCP-ng lab: full 85,774,565,376-byte logical volume, 74,917,490,688 bytes read, archive verification and exact-ID VSS cleanup PASS. Filesystem restoration still pending.
 - 0.3.5: bounded parallel compression, configurable level/workers, phase-local ETA and throughput, total elapsed, separate flush/cleanup/verification. Release snapshot before full archive verification; preserve mandatory integrity checks. Whole-system backup deferred until restored filesystem validated.
+
+- 0.3.6: bounded overlapped capture and decode pipeline for DDR v1/v2; parallel verification; opt-in sparse restore; opt-in indexed v2 reads with explicit partial-integrity warning. Tests cover pipeline errors/order, sparse trailing holes, cross-block reads and corrupt index. Windows lab performance and NTFS recovery validation pending.
