@@ -4,12 +4,13 @@ use std::{fs::{File, OpenOptions}, io::{Read, Write, BufReader, BufWriter, Seek,
 const MAGIC: &[u8;8] = b"DDR00001";
 const BLOCK: usize = 4 * 1024 * 1024;
 #[derive(Parser)]
-#[command(version, about="Experimental disk image archive; physical capture Linux only")]
+#[command(version, about="Experimental disk image archive; offline physical capture; experimental")]
 struct Cli { #[command(subcommand)] cmd: Command }
 #[derive(Subcommand)]
 enum Command {
     Dump { source: PathBuf, image: PathBuf, #[arg(long)] offline: bool },
     List,
+    Inspect { #[arg(default_value="C:")] volume: String },
     Read { image: PathBuf, offset: u64, length: u64, destination: PathBuf },
     Verify { image: PathBuf },
     Info { image: PathBuf },
@@ -33,7 +34,7 @@ fn u32read(r: &mut impl Read) -> Result<u32> { let mut b=[0;4]; r.read_exact(&mu
 fn u64read(r: &mut impl Read) -> Result<u64> { let mut b=[0;8]; r.read_exact(&mut b)?; Ok(u64::from_le_bytes(b)) }
 fn dump(source: &Path, image: &Path, offline: bool) -> Result<()> {
     let (f,size,regular)=source_file(source,offline)?;
-    let mut r=BufReader::new(f);
+    let mut r=f;
     let mut w=BufWriter::new(output(image)?);
     w.write_all(MAGIC)?;
     w.write_all(&size.to_le_bytes())?;
@@ -87,6 +88,7 @@ fn scan(r: &mut impl Read, mut out: Option<&mut dyn Write>) -> Result<u64> {
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Command::List => list_disks(),
+        Command::Inspect{volume} => inspect_volume(&volume),
         Command::Read{image,offset,length,destination} => read_range(&image,offset,length,&destination),
         Command::Dump{source,image,offline}=>dump(&source,&image,offline).context("dump failed; incomplete output may remain"),
         Command::Verify{image}|Command::Info{image}=>{
@@ -158,7 +160,9 @@ fn source_file(p: &Path, offline: bool) -> Result<(File,u64,bool)> {
         f.seek(SeekFrom::Start(0))?;
         Ok((f,size,false))
     }
-    #[cfg(not(target_os="linux"))]
+    #[cfg(windows)]
+    { windows_source(p,offline) }
+    #[cfg(not(any(target_os="linux",windows)))]
     { let _=(p,offline); anyhow::bail!("physical capture not enabled on this platform") }
 }
 // Build a bounded in-memory index from the existing DDR v1 stream, without changing its format.
@@ -197,4 +201,67 @@ fn read_range(image:&Path,offset:u64,length:u64,destination:&Path)->Result<()> {
     }
     w.flush()?; w.get_ref().sync_all()?;
     Ok(())
+}
+
+#[cfg(windows)]
+fn disk_number(s:&str)->Result<u32> {
+    let lower=s.to_ascii_lowercase();
+    let digits=lower.strip_prefix("disk").or_else(||lower.strip_prefix(r"\\.\physicaldrive")).context("use diskN or an ordinary image file")?;
+    ensure!(!digits.is_empty() && digits.bytes().all(|c|c.is_ascii_digit()),"invalid disk number");
+    Ok(digits.parse()?)
+}
+#[cfg(windows)]
+fn ps(script:&str)->Result<String>{
+    let o=std::process::Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",script]).output()?;
+    ensure!(o.status.success(),"PowerShell failed: {}",String::from_utf8_lossy(&o.stderr));
+    Ok(String::from_utf8(o.stdout)?.trim().to_string())
+}
+#[cfg(windows)]
+fn offline_disk_info(n:u32)->Result<(u64,String)> {
+    let script=format!("$ErrorActionPreference='Stop'; $d=Get-Disk -Number {}; if (!$d.IsOffline -or !$d.IsReadOnly -or $d.IsBoot -or $d.IsSystem) {{ throw 'Disk must already be offline, read-only, and not a boot/system disk' }}; if ([string]::IsNullOrWhiteSpace($d.UniqueId)) {{ throw 'Missing disk identity' }}; [Console]::WriteLine($d.Size); [Console]::WriteLine($d.UniqueId)",n);
+    let out=ps(&script)?;
+    let mut lines=out.lines();
+    let size:u64=lines.next().context("missing disk size")?.trim().parse()?;
+    let id=lines.next().context("missing disk identity")?.trim().to_owned();
+    ensure!(size>0 && !id.is_empty() && lines.next().is_none(),"invalid disk information");
+    Ok((size,id))
+}
+#[cfg(windows)]
+fn windows_source(p:&Path,offline:bool)->Result<(File,u64,bool)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    ensure!(offline,"physical capture requires --offline");
+    let n=disk_number(&p.to_string_lossy())?;
+    let before=offline_disk_info(n)?;
+    // No write access requested. Share flags are required by Windows physical disks.
+    let path=format!(r"\\.\PhysicalDrive{}",n);
+    let f=OpenOptions::new().read(true).share_mode(3).open(path)?;
+    let after=offline_disk_info(n)?;
+    ensure!(before==after,"disk identity or size changed");
+    ensure!(before.0%4096==0,"prototype requires disk length aligned to 4096 bytes");
+    eprintln!("Offline read-only disk {}: {} bytes; ID {}",n,before.0,before.1);
+    Ok((f,before.0,false))
+}
+fn inspect_volume(volume:&str)->Result<()> {
+    #[cfg(windows)]
+    {
+        let b=volume.as_bytes();
+        ensure!(b.len()==2 && b[0].is_ascii_alphabetic() && b[1]==b':',"use a drive letter such as C:");
+        let letter=b[0].to_ascii_uppercase() as char;
+        let script=format!("$ErrorActionPreference='Stop'; $v=Get-Volume -DriveLetter '{0}'; $p=Get-Partition -DriveLetter '{0}'; $d=$p | Get-Disk; $v | Select-Object DriveLetter,FileSystem,Size,SizeRemaining,HealthStatus | Format-List; $p | Select-Object DiskNumber,PartitionNumber,Offset,Size | Format-List; $d | Select-Object Number,PartitionStyle,IsBoot,IsSystem | Format-List; if ($v.FileSystem -eq 'NTFS') {{ try {{ Get-PartitionSupportedSize -DriveLetter '{0}' | Format-List }} catch {{ Write-Warning 'Minimum size unavailable' }} }}",letter);
+        println!("{}",ps(&script)?);
+        println!("SizeMin is advisory for the current partition, not a guaranteed restore size.");
+    }
+    #[cfg(not(windows))]
+    {let _=volume; anyhow::bail!("volume inspection currently Windows only");}
+    Ok(())
+}
+#[cfg(all(test,windows))]
+mod windows_tests {
+    use super::*;
+    #[test] fn parses_disk_numbers() {
+        assert_eq!(disk_number("disk12").unwrap(),12);
+        assert_eq!(disk_number(r"\\.\PhysicalDrive0").unwrap(),0);
+        assert!(disk_number("C:").is_err());
+        assert!(disk_number("disk1;foo").is_err());
+    }
 }
