@@ -125,12 +125,89 @@ mod win {
     impl Read for SyncFile{fn read(&mut self,b:&mut [u8])->std::io::Result<usize>{self.0.read(b)}}
     impl Write for SyncFile{fn write(&mut self,b:&[u8])->std::io::Result<usize>{self.0.write(b)}fn flush(&mut self)->std::io::Result<()>{self.0.sync_all()}}
     impl Seek for SyncFile{fn seek(&mut self,p:SeekFrom)->std::io::Result<u64>{self.0.seek(p)}}
+    #[derive(Clone,Debug,PartialEq,Eq)]
+    struct HotSpec{efi:(u64,u64),ntfs:(u64,u64),volume:String,metadata:Vec<(u64,Vec<u8>)>}
+    fn hot_spec(src:&mut File,s:&Disk)->Result<HotSpec>{
+        let sector=s.sector;
+        let primary=read_at(src,sector,sector as usize)?;
+        let backup=read_at(src,s.size-sector,sector as usize)?;
+        valid_header(&primary)?;valid_header(&backup)?;
+        let count=u32at(&primary,80) as usize;let entry=u32at(&primary,84) as usize;
+        let bytes=count.checked_mul(entry).context("GPT table overflow")?;
+        ensure!(entry>=128 && bytes<=MAX_TABLE,"unsupported GPT table");
+        let plen=(bytes as u64).div_ceil(sector)*sector;
+        let po=u64at(&primary,72)*sector;let bo=u64at(&backup,72)*sector;
+        let table=read_at(src,po,plen as usize)?;
+        let mut efi=None;let mut ntfs=None;let mut msr=0;
+        // GPT GUID byte order on disk.
+        let eg=[0x28,0x73,0x2a,0xc1,0x1f,0xf8,0xd2,0x11,0xba,0x4b,0,0xa0,0xc9,0x3e,0xc9,0x3b];
+        let mg=[0x16,0xe3,0xc9,0xe3,0x5c,0x0b,0xb8,0x4d,0x81,0x7d,0xf9,0x2d,0xf0,0x02,0x15,0xae];
+        let ng=[0xa2,0xa0,0xd0,0xeb,0xe5,0xb9,0x33,0x44,0x87,0xc0,0x68,0xb6,0xb7,0x26,0x99,0xc7];
+        for e in table[..bytes].chunks_exact(entry){
+            if e[..16].iter().all(|&b|b==0){continue;}
+            let a=u64at(e,32);let b=u64at(e,40);
+            ensure!(a<=b && b<s.size/sector,"partition geometry invalid");
+            let span=(a*sector,(b-a+1)*sector);
+            if e[..16]==eg {ensure!(efi.replace(span).is_none(),"multiple EFI partitions");}
+            else if e[..16]==mg {msr+=1;}
+            else if e[..16]==ng {ensure!(ntfs.replace(span).is_none(),"multiple data partitions");}
+            else {anyhow::bail!("unsupported GPT partition type for online clone");}
+        }
+        let efi=efi.context("missing EFI")?;let ntfs=ntfs.context("missing Windows partition")?;
+        ensure!(msr==1 && efi.1<=512*1024*1024,"unsupported EFI/MSR layout");
+        let script=format!("$ErrorActionPreference='Stop'; $letter=$env:SystemDrive.TrimEnd(':'); $p=Get-Partition -DriveLetter $letter; $v=Get-Volume -DriveLetter $letter; if($p.DiskNumber -ne {} -or $p.Offset -ne {} -or $p.Size -ne {} -or $v.FileSystem -ne 'NTFS') {{ throw 'System NTFS geometry mismatch' }}; $b=Get-BitLockerVolume -MountPoint $env:SystemDrive -ErrorAction Stop; if($b.VolumeStatus -ne 'FullyDecrypted' -or $b.EncryptionPercentage -ne 0) {{ throw 'BitLocker is not fully decrypted' }}; [Console]::WriteLine($env:SystemDrive)",s.number,ntfs.0,ntfs.1);
+        let volume=crate::ps(&script)?;
+        ensure!(volume.len()==2 && volume.as_bytes()[0].is_ascii_alphabetic() && volume.ends_with(':'),"invalid system volume");
+        let metadata=vec![(0,read_at(src,0,sector as usize)?),(sector,primary),(po,table),(bo,read_at(src,bo,plen as usize)?),(s.size-sector,backup)];
+        Ok(HotSpec{efi,ntfs,volume,metadata})
+    }
+    // Composite source: frozen NTFS snapshot, buffered EFI and GPT; all other sectors zero.
+    struct Composite{pos:u64,size:u64,regions:Vec<(u64,Vec<u8>)>,ntfs:(u64,u64),shadow:File}
+    impl Seek for Composite{
+        fn seek(&mut self,p:SeekFrom)->std::io::Result<u64>{
+            let v=match p{SeekFrom::Start(n)=>n as i128,SeekFrom::Current(n)=>self.pos as i128+n as i128,SeekFrom::End(n)=>self.size as i128+n as i128};
+            if v<0 || v>self.size as i128{return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"composite seek"));}
+            self.pos=v as u64;Ok(self.pos)
+        }
+    }
+    impl Read for Composite{
+        fn read(&mut self,b:&mut [u8])->std::io::Result<usize>{
+            let n=(self.size-self.pos).min(b.len() as u64) as usize;let b=&mut b[..n];b.fill(0);
+            let p=self.pos;let end=p+n as u64;
+            for (off,data) in &self.regions {let a=p.max(*off);let z=end.min(*off+data.len() as u64);if a<z{b[(a-p) as usize..(z-p) as usize].copy_from_slice(&data[(a-*off) as usize..(z-*off) as usize]);}}
+            let a=p.max(self.ntfs.0);let z=end.min(self.ntfs.0+self.ntfs.1);
+            if a<z {self.shadow.seek(SeekFrom::Start(a-self.ntfs.0))?;self.shadow.read_exact(&mut b[(a-p) as usize..(z-p) as usize])?;}
+            self.pos=end;Ok(n)
+        }
+    }
+    fn hot_clone(mut src:File,s:&Disk,t:&Disk,plan:&Layout,spec:HotSpec,overwrite:bool,prepare:bool)->Result<()>{
+        let started=std::time::Instant::now();
+        eprintln!("EXPERIMENTAL crash-consistent NTFS clone; EFI sampled separately; no application consistency guarantee");
+        let efi=read_at(&mut src,spec.efi.0,spec.efi.1 as usize)?;
+        ensure!(efi[82..90]==*b"FAT32   " && efi[510..512]==[0x55,0xaa],"EFI not recognized as FAT32");
+        crate::vss::with_shadow(&spec.volume,|path,_|{
+            let mut shadow=OpenOptions::new().read(true).share_mode(7).open(path)?;
+            crate::smart::allow_extended_read(&shadow)?;
+            ensure!(crate::smart::volume_length(&shadow)?==spec.ntfs.1,"snapshot length does not match partition");
+            let boot=read_at(&mut shadow,0,4096)?;
+            ensure!(&boot[3..11]==b"NTFS    ","snapshot is not NTFS");
+            read_at(&mut shadow,spec.ntfs.1-1048576,1048576)?;
+            ensure!(hot_spec(&mut src,s)?==spec && read_at(&mut src,spec.efi.0,spec.efi.1 as usize)?==efi,"source GPT or EFI changed during snapshot creation");
+            let mut regions=spec.metadata.clone();regions.push((spec.efi.0,efi.clone()));
+            let mut composite=Composite{pos:0,size:s.size,regions,ntfs:spec.ntfs,shadow};
+            let mut dst=target_open(s,t,overwrite,prepare)?;
+            transfer(&mut composite,&mut dst,s.size,t.size,s.sector,plan)?;
+            ensure!(hot_spec(&mut src,s)?==spec && read_at(&mut src,spec.efi.0,spec.efi.1 as usize)?==efi,"source GPT or EFI changed during clone; do not boot target");
+            Ok(())
+        })?;
+        println!("Online clone PASS; elapsed {}; independent boot validation required; target remains offline",crate::engine::duration(started.elapsed()));Ok(())
+    }
     fn partitions(n:u32)->Result<String>{
         crate::ps(&format!("$ErrorActionPreference='Stop'; $d=Get-Disk -Number {n}; if($d.NumberOfPartitions -gt 0) {{ Get-Partition -DiskNumber {n} | Format-Table PartitionNumber,DriveLetter,Type,GptType,Offset,Size -AutoSize | Out-String -Width 240 }}"))
     }
     fn target_open(s:&Disk,t:&Disk,overwrite:bool,prepare:bool)->Result<SyncFile>{
         ensure!(info(s.number)?==*s && info(t.number)?==*t,"disk inventory changed before preparation");
-        let mut expected=t.clone();
+        let mut expected=(*t).clone();
         if !t.offline {
             ensure!(prepare,"target must be offline");
             // Refuse pagefile, crash dump, boot/system, or unknown mounted-volume ownership.
