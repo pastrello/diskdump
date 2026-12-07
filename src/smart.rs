@@ -39,7 +39,7 @@ fn block_data(r:&mut (impl Read+Seek),h:&Header,pos:u64,n:usize)->Result<(Vec<u8
         let needed=h.needed(lcn);
         let mut end=(i+h.cluster as usize).min(n);
         while end<n && h.needed((pos+end as u64)/h.cluster)==needed {end=(end+h.cluster as usize).min(n);}
-        if needed {r.seek(SeekFrom::Start(pos+i as u64))?;r.read_exact(&mut data[i..end])?;read+=(end-i) as u64;}
+        if needed {let offset=pos+i as u64; r.seek(SeekFrom::Start(offset)).with_context(||format!("seek source offset {offset}"))?;r.read_exact(&mut data[i..end]).with_context(||format!("read source offset {offset}, length {}",end-i))?;read+=(end-i) as u64;}
         i=end;
     }
     Ok((data,read))
@@ -135,6 +135,14 @@ pub fn dump_online(source:&std::path::Path,dest:&std::path::Path)->Result<()> {
             ensure!(size>=declared && size-declared<=cluster*2 && size%sector==0,"device and NTFS geometry disagree");
             let (map,count)=crate::analysis::capture_map(&f,cluster,path)?;
             let h=Header{size,cluster,count,map};h.validate()?;
+            // The filesystem may hide the final sectors even when GET_LENGTH_INFO includes them.
+            // Enable extended DASD only on this read-only snapshot handle, never a live volume.
+            allow_extended_read(&f)?;
+            let mut tail=vec![0u8;(size.min(1048576)) as usize];
+            let tail_start=size-tail.len() as u64;
+            f.seek(SeekFrom::Start(tail_start))?;
+            f.read_exact(&mut tail).with_context(||format!("preflight final volume region at {tail_start}, length {}",tail.len()))?;
+            println!("Extended DASD read enabled; final {} bytes readable (preflight PASS)",tail.len());
             println!("Snapshot {id}; NTFS volume only; no writer coordination; logical bytes {size}");
             let mut w=BufWriter::new(crate::output(&dest)?);
             write_image(&mut f,&mut w,&h)?;
@@ -157,4 +165,38 @@ fn volume_length(f:&std::fs::File)->Result<u64>{
     let ok=unsafe{DeviceIoControl(f.as_raw_handle(),0x0007405c,std::ptr::null(),0,(&mut len as *mut i64).cast(),8,&mut got,std::ptr::null_mut())};
     if ok==0{return Err(std::io::Error::last_os_error().into());}
     ensure!(got==8 && len>0,"invalid device length");Ok(len as u64)
+}
+
+#[cfg(windows)]
+fn allow_extended_read(f:&std::fs::File)->Result<()> {
+    use std::{ffi::c_void,os::windows::io::AsRawHandle};
+    #[link(name="kernel32")]
+    extern "system" {fn DeviceIoControl(h:*mut c_void,code:u32,input:*const c_void,ilen:u32,output:*mut c_void,olen:u32,returned:*mut u32,overlapped:*mut c_void)->i32;}
+    const FSCTL_ALLOW_EXTENDED_DASD_IO:u32=0x00090083;
+    let mut got=0u32;
+    let ok=unsafe{DeviceIoControl(f.as_raw_handle(),FSCTL_ALLOW_EXTENDED_DASD_IO,std::ptr::null(),0,std::ptr::null_mut(),0,&mut got,std::ptr::null_mut())};
+    if ok==0 {return Err(std::io::Error::last_os_error()).context("FSCTL_ALLOW_EXTENDED_DASD_IO on read-only snapshot");}
+    Ok(())
+}
+#[cfg(test)]
+mod tail_tests {
+    use super::*;
+    use std::io::Cursor;
+    #[test]
+    fn incomplete_tail_is_not_silently_zero_filled() {
+        let h=Header{size:5*1024*1024,cluster:4096,count:1280,map:vec![0;160]};
+        let mut source=Cursor::new(vec![42;h.size as usize-512]);
+        let mut image=Vec::new();
+        let err=write_image(&mut source,&mut image,&h).unwrap_err();
+        assert!(format!("{err:#}").contains("read source offset 4194304"));
+        assert!(scan(&mut Cursor::new(image),None,None).is_err());
+    }
+    #[test]
+    fn preserves_non_cluster_tail() {
+        let h=Header{size:4*1024*1024+512,cluster:4096,count:1024,map:vec![0;128]};
+        let mut source=Cursor::new(vec![42;h.size as usize]);
+        let mut image=Vec::new();write_image(&mut source,&mut image,&h).unwrap();
+        let mut out=Vec::new();scan(&mut Cursor::new(image),Some(&mut out),None).unwrap();
+        assert_eq!(out.len(),h.size as usize);assert_eq!(&out[out.len()-512..],&[42;512]);
+    }
 }
