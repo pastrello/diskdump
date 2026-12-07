@@ -15,3 +15,6 @@
 - 0.3.3: experimental NTFS volume smart capture, DDR v2 bitmap/index, v1 reader compatibility, separate local disk destination, verification and snapshot cleanup. Pending lab restore/filesystem validation; writer-aware whole-system capture, efficient indexed reads, shrink and boot testing remain pending.
 
 - 0.3.4 hotfix: lab 0.3.3 capture stopped at logical offset 85,773,516,800 of 85,774,565,376 bytes; snapshot cleanup succeeded. Microsoft documents FSCTL_ALLOW_EXTENDED_DASD_IO for final volume sectors. Enable on read-only snapshot, probe tail before output creation, add error offsets and truncated-tail regression. Pending lab verification. Whole-system backup deferred to 0.3.5 or later.
+
+- 0.3.4 validated in Windows/XCP-ng lab: full 85,774,565,376-byte logical volume, 74,917,490,688 bytes read, archive verification and exact-ID VSS cleanup PASS. Filesystem restoration still pending.
+- 0.3.5: bounded parallel compression, configurable level/workers, phase-local ETA and throughput, total elapsed, separate flush/cleanup/verification. Release snapshot before full archive verification; preserve mandatory integrity checks. Whole-system backup deferred until restored filesystem validated.
