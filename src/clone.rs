@@ -87,3 +87,84 @@ pub fn transfer(src:&mut (impl Read+Seek),dst:&mut (impl Read+Write+Seek),size:u
     ensure!(expected==actual.finalize(),"destination readback mismatch");
     let verified=layout(dst,target,target,sector)?;ensure!(verified.kind==plan.kind,"destination partition layout mismatch");progress.finish();println!("Clone readback BLAKE3: {expected}");Ok(())
 }
+
+pub fn run(source:&str,target:&str,dry_run:bool,offline:bool,confirm:Option<&str>)->Result<()>{
+    #[cfg(windows)]
+    {win::run(source,target,dry_run,offline,confirm)}
+    #[cfg(not(windows))]
+    {let _=(source,target,dry_run,offline,confirm);anyhow::bail!("physical clone currently Windows only")}
+}
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use std::{fs::{File,OpenOptions},os::windows::fs::OpenOptionsExt};
+    #[derive(Debug,PartialEq,Eq)]
+    struct Disk{number:u32,size:u64,sector:u64,physical:u64,id:String,offline:bool,readonly:bool,boot:bool,system:bool,parts:u32,bus:String,style:String}
+    fn info(n:u32)->Result<Disk>{
+        let script=format!("$ErrorActionPreference='Stop'; $d=Get-Disk -Number {n}; $p=@(Get-Partition -DiskNumber {n} -ErrorAction SilentlyContinue); [Console]::WriteLine(($d.Number,$d.Size,$d.LogicalSectorSize,$d.PhysicalSectorSize,$d.UniqueId,$d.IsOffline,$d.IsReadOnly,$d.IsBoot,$d.IsSystem,$d.NumberOfPartitions,$d.BusType,$d.PartitionStyle -join '|')); foreach($x in $p) {{ [Console]::Error.WriteLine(('Partition '+$x.PartitionNumber+' '+$x.Type+' '+$x.Offset+' '+$x.Size)) }}");
+        let out=crate::ps(&script)?;let p:Vec<_>=out.split('|').collect();ensure!(p.len()==12,"invalid disk inventory");
+        let boolean=|s:&str|->Result<bool>{match s.to_ascii_lowercase().as_str(){"true"=>Ok(true),"false"=>Ok(false),_=>anyhow::bail!("unknown disk flag")}};
+        let d=Disk{number:p[0].parse()?,size:p[1].parse()?,sector:p[2].parse()?,physical:p[3].parse()?,id:p[4].trim().to_string(),offline:boolean(p[5])?,readonly:boolean(p[6])?,boot:boolean(p[7])?,system:boolean(p[8])?,parts:p[9].parse()?,bus:p[10].to_string(),style:p[11].to_string()};
+        ensure!(d.number==n && !d.id.is_empty(),"missing disk identity");Ok(d)
+    }
+    fn open(n:u32,write:bool)->Result<File>{Ok(OpenOptions::new().read(true).write(write).share_mode(if write{0}else{1}).open(format!(r"\\.\PhysicalDrive{n}"))?)}
+    struct SyncFile(File);
+    impl Read for SyncFile{fn read(&mut self,b:&mut [u8])->std::io::Result<usize>{self.0.read(b)}}
+    impl Write for SyncFile{fn write(&mut self,b:&[u8])->std::io::Result<usize>{self.0.write(b)}fn flush(&mut self)->std::io::Result<()>{self.0.sync_all()}}
+    impl Seek for SyncFile{fn seek(&mut self,p:SeekFrom)->std::io::Result<u64>{self.0.seek(p)}}
+    pub(super) fn run(source:&str,target:&str,dry_run:bool,offline:bool,confirm:Option<&str>)->Result<()>{
+        let sn=crate::disk_number(source)?;let tn=crate::disk_number(target)?;ensure!(sn!=tn,"source equals target");
+        let s=info(sn)?;let t=info(tn)?;
+        println!("Source: {s:#?}\nTarget: {t:#?}");
+        ensure!(s.id!=t.id,"duplicate disk identity");
+        ensure!(s.sector==t.sector && s.physical==t.physical && matches!(s.sector,512|4096),"sector geometry differs or unsupported");
+        ensure!(t.size>=s.size,"target smaller than source; shrink not implemented");
+        ensure!(!t.boot && !t.system && t.offline && !t.readonly && t.parts==0 && t.style=="RAW","target must be offline writable uninitialized RAW disk with zero partitions");
+        ensure!(s.offline && s.readonly && !s.boot && !s.system,"source must be offline read-only non-running disk; use separate helper VM");
+        ensure!(matches!(s.style.as_str(),"GPT"|"MBR"),"unsupported source partition style");
+        let token=blake3::hash(format!("{}|{}|{}|{}|{}|{}",s.number,s.id,s.size,t.number,t.id,t.size).as_bytes()).to_hex().to_string();
+        let mut src=open(sn,false)?;
+        ensure!(info(sn)?==s && info(tn)?==t,"disk inventory changed");
+        let plan=layout(&mut src,s.size,t.size,s.sector)?;
+        println!("Layout {}; source bytes {}; target bytes {}; {} GPT patch regions",plan.kind,s.size,t.size,plan.patches.len());
+        println!("Confirmation token: {token}");
+        if dry_run {println!("DRY RUN: no destination write handle opened");return Ok(());}
+        ensure!(offline && confirm==Some(token.as_str()),"requires --offline and exact --confirm token from dry-run");
+        ensure!(info(sn)?==s && info(tn)?==t,"disk identity/state changed before opening target");
+        let mut dst=SyncFile(open(tn,true).context("exclusive target open failed; no write performed")?);
+        ensure!(info(sn)?==s && info(tn)?==t,"disk identity/state changed after opening target");
+        // Require blank edge sectors, independently of Windows partition inventory.
+        let edge=1024*1024usize;
+        ensure!(t.size>=2*edge as u64,"target too small");
+        ensure!(read_at(&mut dst,0,edge)?.iter().all(|&b|b==0) && read_at(&mut dst,t.size-edge as u64,edge)?.iter().all(|&b|b==0),"target edge regions are not blank");
+        eprintln!("WARNING: destructive write to confirmed disk {tn}; keep original disconnected when booting clone");
+        let started=std::time::Instant::now();
+        transfer(&mut src,&mut dst,s.size,t.size,s.sector,&plan)?;
+        println!("Clone PASS; elapsed {}; boot not yet validated",crate::engine::duration(started.elapsed()));Ok(())
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;use std::io::Cursor;
+    fn gpt()->Vec<u8>{
+        let mut disk=vec![0u8;1024*1024];let last=disk.len() as u64/512-1;
+        disk[510]=0x55;disk[511]=0xaa;disk[450]=0xee;put32(&mut disk,454,1);put32(&mut disk,458,last as u32);
+        let mut table=vec![0;512];table[0]=1;table[16]=2;put64(&mut table,32,34);put64(&mut table,40,100);
+        disk[1024..1536].copy_from_slice(&table);
+        let b=(last-1) as usize*512;disk[b..b+512].copy_from_slice(&table);
+        for (cur,alt,tlba) in [(1,last,2),(last,1,last-1)]{
+            let mut h=vec![0;512];h[..8].copy_from_slice(b"EFI PART");put32(&mut h,8,0x10000);put32(&mut h,12,92);put64(&mut h,24,cur);put64(&mut h,32,alt);put64(&mut h,40,34);put64(&mut h,48,last-2);h[56]=3;put64(&mut h,72,tlba);put32(&mut h,80,4);put32(&mut h,84,128);put32(&mut h,88,crc(&table));fix_crc(&mut h);disk[cur as usize*512..(cur as usize+1)*512].copy_from_slice(&h);
+        }
+        disk[34*512..35*512].fill(42);disk
+    }
+    #[test]fn exact_and_larger(){
+        let bytes=gpt();let size=bytes.len() as u64;
+        for target in [size,size*2]{
+            let mut src=Cursor::new(bytes.clone());let plan=layout(&mut src,size,target,512).unwrap();let mut dst=Cursor::new(vec![0;target as usize]);
+            transfer(&mut src,&mut dst,size,target,512,&plan).unwrap();
+            assert_eq!(&dst.get_ref()[34*512..35*512],&[42;512]);
+            if target==size{assert_eq!(dst.into_inner(),bytes);}
+        }
+    }
+    #[test]fn bad_crc_and_smaller(){let mut b=gpt();let n=b.len() as u64;b[512+16]^=1;assert!(layout(&mut Cursor::new(&b),n,n,512).is_err());assert!(layout(&mut Cursor::new(&b),n,n-512,512).is_err());}
+}
