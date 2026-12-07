@@ -1,6 +1,7 @@
 mod analysis;
 mod vss;
 mod smart;
+mod engine;
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, Subcommand};
 use std::{fs::{File, OpenOptions}, io::{Read, Write, BufReader, BufWriter, Seek, SeekFrom}, path::{Path, PathBuf}};
@@ -11,7 +12,7 @@ const BLOCK: usize = 4 * 1024 * 1024;
 struct Cli { #[command(subcommand)] cmd: Command }
 #[derive(Subcommand)]
 enum Command {
-    Dump { source: PathBuf, image: PathBuf, #[arg(long)] offline: bool, #[arg(long)] online: bool, #[arg(long)] smart: bool },
+    Dump { source: PathBuf, image: PathBuf, #[arg(long)] offline: bool, #[arg(long)] online: bool, #[arg(long)] smart: bool, #[arg(long,default_value_t=3)] level:i32, #[arg(long,default_value_t=0)] threads:usize },
     List,
     Vss { #[command(subcommand)] action: vss::Action },
     Bitmap { volume: String },
@@ -38,27 +39,31 @@ fn output(p: &Path) -> Result<File> {
 }
 fn u32read(r: &mut impl Read) -> Result<u32> { let mut b=[0;4]; r.read_exact(&mut b)?; Ok(u32::from_le_bytes(b)) }
 fn u64read(r: &mut impl Read) -> Result<u64> { let mut b=[0;8]; r.read_exact(&mut b)?; Ok(u64::from_le_bytes(b)) }
-fn dump(source: &Path, image: &Path, offline: bool) -> Result<()> {
+fn dump(source: &Path, image: &Path, offline: bool, engine:&engine::Engine) -> Result<()> {
     let (f,size,regular)=source_file(source,offline)?;
     let mut r=f;
     let mut w=BufWriter::new(output(image)?);
     w.write_all(MAGIC)?;
     w.write_all(&size.to_le_bytes())?;
     let mut left=size;
-    let mut data=vec![0;BLOCK];
     let mut total=blake3::Hasher::new();
     total.update(MAGIC); total.update(&size.to_le_bytes());
+    let mut progress=engine::Progress::new("Capture",size);
     while left>0 {
-        let n=left.min(BLOCK as u64) as usize;
-        let b=&mut data[..n]; r.read_exact(b)?;
-        let hash=blake3::hash(b); total.update(b);
-        let compressed=if b.iter().all(|&v|v==0) { Vec::new() } else { zstd::bulk::compress(b,3)? };
-        w.write_all(&(compressed.len() as u32).to_le_bytes())?;
-        w.write_all(hash.as_bytes())?;
-        w.write_all(&compressed)?;
-        left-=n as u64;
-        eprint!("\r{} / {} bytes",size-left,size);
+        let mut batch=Vec::new();let mut remaining=left;
+        for _ in 0..engine.threads {
+            if remaining==0{break;}
+            let n=remaining.min(BLOCK as u64) as usize;
+            let mut data=vec![0;n];r.read_exact(&mut data)?;remaining-=n as u64;batch.push(data);
+        }
+        for (data,hash,payload) in engine.compress(batch)? {
+            total.update(&data);
+            w.write_all(&(payload.len() as u32).to_le_bytes())?;
+            w.write_all(hash.as_bytes())?;w.write_all(&payload)?;
+            left-=data.len() as u64;progress.update(size-left,"logical throughput");
+        }
     }
+    progress.finish();
     if regular { ensure!(r.read(&mut [0;1])?==0,"source grew during capture"); }
     w.write_all(total.finalize().as_bytes())?;
     w.flush()?; w.get_ref().sync_all()?;
@@ -99,7 +104,7 @@ fn main() -> Result<()> {
         Command::Plan{disk,size} => analysis::plan(&disk,size.as_deref()),
         Command::Inspect{volume} => inspect_volume(&volume),
         Command::Read{image,offset,length,destination} => read_range(&image,offset,length,&destination),
-        Command::Dump{source,image,offline,online,smart}=>{ensure!(online==smart && !(offline && online),"online and smart must be used together; conflicts with offline"); if online {smart::dump_online(&source,&image)} else {dump(&source,&image,offline)}.context("dump failed; incomplete output may remain")},
+        Command::Dump{source,image,offline,online,smart,level,threads}=>{ensure!(online==smart && !(offline && online),"online and smart must be used together; conflicts with offline"); let start=std::time::Instant::now(); let engine=engine::Engine::new(level,threads)?; println!("ZSTD level {}; compression workers {}",engine.level,engine.threads); let result=if online {smart::dump_online(&source,&image,&engine)} else {dump(&source,&image,offline,&engine)}; eprintln!("Total elapsed: {} ({})",engine::duration(start.elapsed()),if result.is_ok(){"PASS"}else{"FAIL"}); result.context("dump failed; incomplete output may remain")},
         Command::Verify{image}|Command::Info{image}=>{
             let f=input(&image)?; let stored=f.metadata()?.len();
             let mut reader=BufReader::new(f); let v2=is_v2(&mut reader)?; let size=if v2 {smart::scan(&mut reader,None,None)?} else {scan(&mut reader,None)?};
