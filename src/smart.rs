@@ -46,7 +46,7 @@ fn block_data(r:&mut (impl Read+Seek),h:&Header,pos:u64,n:usize)->Result<(Vec<u8
 }
 #[cfg(test)]
 pub fn write_image(r:&mut (impl Read+Seek+Send),w:&mut impl Write,h:&Header)->Result<()> {write_parallel(r,w,h,&crate::engine::Engine::new(3,1)?)}
-pub fn write_parallel(r:&mut (impl Read+Seek),w:&mut impl Write,h:&Header,engine:&crate::engine::Engine)->Result<()> {
+pub fn write_parallel(r:&mut (impl Read+Seek+Send),w:&mut impl Write,h:&Header,engine:&crate::engine::Engine)->Result<()> {
     let header=h.encode()?;w.write_all(&header)?;
     let mut hash=blake3::Hasher::new();hash.update(&header);
     let mut pos=0;let mut read=0;let mut offsets=Vec::new();let mut filepos=header.len() as u64;
