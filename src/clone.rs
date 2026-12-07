@@ -88,17 +88,17 @@ pub fn transfer(src:&mut (impl Read+Seek),dst:&mut (impl Read+Write+Seek),size:u
     let verified=layout(dst,target,target,sector)?;ensure!(verified.kind==plan.kind,"destination partition layout mismatch");progress.finish();println!("Clone readback BLAKE3: {expected}");Ok(())
 }
 
-pub fn run(source:&str,target:&str,dry_run:bool,offline:bool,confirm:Option<&str>)->Result<()>{
+pub fn run(source:&str,target:&str,dry_run:bool,offline:bool,confirm:Option<&str>,online:bool,overwrite:bool,prepare:bool)->Result<()>{
     #[cfg(windows)]
-    {win::run(source,target,dry_run,offline,confirm)}
+    {win::run(source,target,dry_run,offline,confirm,online,overwrite,prepare)}
     #[cfg(not(windows))]
-    {let _=(source,target,dry_run,offline,confirm);anyhow::bail!("physical clone currently Windows only")}
+    {let _=(source,target,dry_run,offline,confirm,online,overwrite,prepare);anyhow::bail!("physical clone currently Windows only")}
 }
 #[cfg(windows)]
 mod win {
     use super::*;
     use std::{fs::{File,OpenOptions},os::windows::fs::OpenOptionsExt};
-    #[derive(Debug,PartialEq,Eq)]
+    #[derive(Debug,PartialEq,Eq,Clone)]
     struct Disk{number:u32,size:u64,sector:u64,physical:u64,id:String,offline:bool,readonly:bool,boot:bool,system:bool,parts:u32,bus:String,style:String,model:String}
     fn info(n:u32)->Result<Disk>{
         let script=format!("$ErrorActionPreference='Stop'; $d=Get-Disk -Number {n}; $p=@(Get-Partition -DiskNumber {n} -ErrorAction SilentlyContinue); [Console]::WriteLine(($d.Number,$d.Size,$d.LogicalSectorSize,$d.PhysicalSectorSize,$d.UniqueId,$d.IsOffline,$d.IsReadOnly,$d.IsBoot,$d.IsSystem,$d.NumberOfPartitions, $d.BusType,$d.PartitionStyle,$d.FriendlyName -join '|')); foreach($x in $p) {{ [Console]::Error.WriteLine(('Partition '+$x.PartitionNumber+' '+$x.Type+' '+$x.Offset+' '+$x.Size)) }}");
@@ -107,7 +107,7 @@ mod win {
         let d=Disk{number:p[0].parse()?,size:p[1].parse()?,sector:p[2].parse()?,physical:p[3].parse()?,id:p[4].trim().to_string(),offline:boolean(p[5])?,readonly:boolean(p[6])?,boot:boolean(p[7])?,system:boolean(p[8])?,parts:p[9].parse()?,bus:p[10].to_string(),style:p[11].to_string(),model:p[12].to_string()};
         ensure!(d.number==n && !d.id.is_empty(),"missing disk identity");Ok(d)
     }
-    fn open(n:u32,write:bool)->Result<File>{Ok(OpenOptions::new().read(true).write(write).share_mode(if write{0}else{1}).open(format!(r"\\.\PhysicalDrive{n}"))?)}
+    fn open(n:u32,write:bool)->Result<File>{Ok(OpenOptions::new().read(true).write(write).share_mode(if write{0}else{3}).open(format!(r"\\.\PhysicalDrive{n}"))?)}
     fn check_handle(f:&File,d:&Disk)->Result<()>{
         use std::{ffi::c_void,os::windows::io::AsRawHandle};
         #[link(name="kernel32")]
@@ -115,7 +115,7 @@ mod win {
         let mut info=[0u32;3];let mut got=0;
         let ok=unsafe{DeviceIoControl(f.as_raw_handle(),0x002d1080,std::ptr::null(),0,info.as_mut_ptr().cast(),12,&mut got,std::ptr::null_mut())};
         if ok==0{return Err(std::io::Error::last_os_error()).context("query opened disk number");}
-        ensure!(got==12 && info[0]==7 && info[1]==d.number && info[2]==u32::MAX,"opened handle is not expected whole disk");
+        ensure!(got==12 && info[0]==7 && info[1]==d.number && matches!(info[2],0|u32::MAX),"opened handle is not expected whole disk");
         let mut size=0i64;
         let ok=unsafe{DeviceIoControl(f.as_raw_handle(),0x0007405c,std::ptr::null(),0,(&mut size as *mut i64).cast(),8,&mut got,std::ptr::null_mut())};
         if ok==0{return Err(std::io::Error::last_os_error()).context("query opened disk length");}
@@ -125,33 +125,64 @@ mod win {
     impl Read for SyncFile{fn read(&mut self,b:&mut [u8])->std::io::Result<usize>{self.0.read(b)}}
     impl Write for SyncFile{fn write(&mut self,b:&[u8])->std::io::Result<usize>{self.0.write(b)}fn flush(&mut self)->std::io::Result<()>{self.0.sync_all()}}
     impl Seek for SyncFile{fn seek(&mut self,p:SeekFrom)->std::io::Result<u64>{self.0.seek(p)}}
-    pub(super) fn run(source:&str,target:&str,dry_run:bool,offline:bool,confirm:Option<&str>)->Result<()>{
+    fn partitions(n:u32)->Result<String>{
+        crate::ps(&format!("$ErrorActionPreference='Stop'; $d=Get-Disk -Number {n}; if($d.NumberOfPartitions -gt 0) {{ Get-Partition -DiskNumber {n} | Format-Table PartitionNumber,DriveLetter,Type,GptType,Offset,Size -AutoSize | Out-String -Width 240 }}"))
+    }
+    fn target_open(s:&Disk,t:&Disk,overwrite:bool,prepare:bool)->Result<SyncFile>{
+        ensure!(info(s.number)?==*s && info(t.number)?==*t,"disk inventory changed before preparation");
+        let mut expected=t.clone();
+        if !t.offline {
+            ensure!(prepare,"target must be offline");
+            // Refuse pagefile, crash dump, boot/system, or unknown mounted-volume ownership.
+            let n=t.number;
+            let id=t.id.replace('\'',"''");
+            crate::ps(&format!("$ErrorActionPreference='Stop'; $d=Get-Disk -Number {n}; if($d.UniqueId.Trim() -cne '{id}' -or $d.IsBoot -or $d.IsSystem -or $d.IsReadOnly -or $d.Size -ne {}) {{ throw 'Target identity/state changed' }}; $p=@(Get-Partition -DiskNumber {n} -ErrorAction Stop); foreach($x in $p) {{ if($x.IsBoot -or $x.IsSystem -or $x.IsActive -or $x.IsShadowCopy) {{ throw 'Protected target partition' }}; $v=Get-Volume -Partition $x -ErrorAction SilentlyContinue; if($v -and $v.HealthStatus -ne 'Healthy') {{ throw 'Unhealthy target volume' }} }}; $pf=@(Get-CimInstance Win32_PageFileUsage -ErrorAction Stop); foreach($x in $p) {{ if($x.DriveLetter -and @($pf | Where-Object {{ $_.Name.StartsWith(([string]$x.DriveLetter+':'),[System.StringComparison]::OrdinalIgnoreCase) }}).Count -gt 0) {{ throw 'Target contains pagefile' }} }}; $d | Set-Disk -IsOffline $true -ErrorAction Stop",t.size))?;
+            expected.offline=true;
+        }
+        ensure!(info(s.number)?==*s && info(t.number)?==expected,"disk inventory changed after preparation");
+        let mut dst=SyncFile(open(t.number,true).context("exclusive offline target open failed; no data written")?);
+        check_handle(&dst.0,&expected)?;
+        ensure!(info(s.number)?==*s && info(t.number)?==expected,"disk state changed after opening target");
+        if !overwrite {
+            let edge=1024*1024usize;ensure!(t.size>=2*edge as u64,"target too small");
+            ensure!(read_at(&mut dst,0,edge)?.iter().all(|&b|b==0) && read_at(&mut dst,t.size-edge as u64,edge)?.iter().all(|&b|b==0),"target edges not blank");
+        }
+        Ok(dst)
+    }
+    pub(super) fn run(source:&str,target:&str,dry_run:bool,offline:bool,confirm:Option<&str>,online:bool,overwrite:bool,prepare:bool)->Result<()>{
         let sn=crate::disk_number(source)?;let tn=crate::disk_number(target)?;ensure!(sn!=tn,"source equals target");
         let s=info(sn)?;let t=info(tn)?;
         println!("Source: {s:#?}\nTarget: {t:#?}");
-        ensure!(s.id!=t.id,"duplicate disk identity");
-        ensure!([&s,&t].iter().all(|d| {let m=d.model.to_ascii_lowercase(); matches!(d.bus.as_str(),"Virtual"|"File Backed Virtual") || m.contains("xensrc pv") || m.contains("qemu harddisk") || m.contains("vmware virtual") || m.contains("msft virtual") }),"this experimental clone only accepts recognized virtual disk models");
-        ensure!(s.sector==t.sector && s.physical==t.physical && matches!(s.sector,512|4096),"sector geometry differs or unsupported");
-        ensure!(t.size>=s.size,"target smaller than source; shrink not implemented");
-        ensure!(!t.boot && !t.system && t.offline && !t.readonly && t.parts==0 && t.style=="RAW","target must be offline writable uninitialized RAW disk with zero partitions");
-        ensure!(s.offline && s.readonly && !s.boot && !s.system,"source must be offline read-only non-running disk; use separate helper VM");
-        ensure!(matches!(s.style.as_str(),"GPT"|"MBR"),"unsupported source partition style");
-        let token=blake3::hash(format!("{}|{}|{}|{}|{}|{}",s.number,s.id,s.size,t.number,t.id,t.size).as_bytes()).to_hex().to_string();
+        let mut blockers=Vec::new();
+        if s.id==t.id {blockers.push("duplicate disk identity");}
+        if ![&s,&t].iter().all(|d| {let m=d.model.to_ascii_lowercase(); matches!(d.bus.as_str(),"Virtual"|"File Backed Virtual") || m.contains("xensrc pv") || m.contains("qemu harddisk") || m.contains("vmware virtual") || m.contains("msft virtual") }) {blockers.push("unrecognized virtual disk model");}
+        if s.sector!=t.sector || s.physical!=t.physical || !matches!(s.sector,512|4096){blockers.push("sector geometry differs or unsupported");}
+        if t.size<s.size{blockers.push("target smaller than source");}
+        if t.boot || t.system || t.readonly {blockers.push("target is boot/system or read-only");}
+        if !t.offline && !prepare {blockers.push("target online: use --prepare-target or manually offline");}
+        if (t.parts!=0 || t.style!="RAW") && !overwrite {blockers.push("target has existing layout: requires --overwrite");}
+        if online {
+            if offline || s.offline || !s.boot || !s.system || s.style!="GPT" || s.parts!=3 || s.sector!=512 {blockers.push("online prototype requires running single-disk GPT/EFI/MSR/NTFS, 512-byte sectors");}
+        }else if !s.offline || !s.readonly || s.boot || s.system {blockers.push("offline clone requires offline read-only non-running source; use --online for running system");}
+        if !matches!(s.style.as_str(),"GPT"|"MBR"){blockers.push("unsupported source layout");}
+        println!("--- Source partitions ---\n{}", partitions(sn)?);
+        println!("--- Target partitions ---\n{}", partitions(tn)?);
+        for b in &blockers {println!("BLOCK: {b}");}
+        let token=blake3::hash(format!("{:?}|{:?}|online={online}|overwrite={overwrite}|prepare={prepare}",s,t).as_bytes()).to_hex().to_string();
+        if !blockers.is_empty(){if dry_run {println!("DRY RUN: blocked; no changes");} anyhow::bail!("clone prerequisites not met");}
         let mut src=open(sn,false)?;check_handle(&src,&s)?;
         ensure!(info(sn)?==s && info(tn)?==t,"disk inventory changed");
         let plan=layout(&mut src,s.size,t.size,s.sector)?;
+        let hot=if online{Some(hot_spec(&mut src,&s)?)}else{None};
         println!("Layout {}; source bytes {}; target bytes {}; {} GPT patch regions",plan.kind,s.size,t.size,plan.patches.len());
         println!("Confirmation token: {token}");
-        if dry_run {println!("DRY RUN: no destination write handle opened");return Ok(());}
-        ensure!(offline && confirm==Some(token.as_str()),"requires --offline and exact --confirm token from dry-run");
+        if dry_run {println!("DRY RUN: no destination write handle opened or disk state changed");return Ok(());}
+        ensure!((offline ^ online) && confirm==Some(token.as_str()),"requires exactly one of --offline/--online and exact --confirm token from matching dry-run");
         ensure!(info(sn)?==s && info(tn)?==t,"disk identity/state changed before opening target");
-        let mut dst=SyncFile(open(tn,true).context("exclusive target open failed; no write performed")?);check_handle(&dst.0,&t)?;check_handle(&src,&s)?;
-        ensure!(info(sn)?==s && info(tn)?==t,"disk identity/state changed after opening target");
-        // Require blank edge sectors, independently of Windows partition inventory.
-        let edge=1024*1024usize;
-        ensure!(t.size>=2*edge as u64,"target too small");
-        ensure!(read_at(&mut dst,0,edge)?.iter().all(|&b|b==0) && read_at(&mut dst,t.size-edge as u64,edge)?.iter().all(|&b|b==0),"target edge regions are not blank");
-        ensure!(info(sn)?==s && info(tn)?==t,"disk state changed during preflight");
+        if online {
+            return hot_clone(src,&s,&t,&plan,hot.context("missing online plan")?,overwrite,prepare);
+        }
+        let mut dst=target_open(&s,&t,overwrite,prepare)?;
         eprintln!("WARNING: destructive write to confirmed disk {tn}; keep original disconnected when booting clone");
         let started=std::time::Instant::now();
         transfer(&mut src,&mut dst,s.size,t.size,s.sector,&plan)?;
