@@ -1,3 +1,4 @@
+mod analysis;
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, Subcommand};
 use std::{fs::{File, OpenOptions}, io::{Read, Write, BufReader, BufWriter, Seek, SeekFrom}, path::{Path, PathBuf}};
@@ -10,6 +11,8 @@ struct Cli { #[command(subcommand)] cmd: Command }
 enum Command {
     Dump { source: PathBuf, image: PathBuf, #[arg(long)] offline: bool },
     List,
+    Bitmap { volume: String },
+    Plan { disk: String, #[arg(long)] size: Option<String> },
     Inspect { #[arg(default_value="C:")] volume: String },
     Read { image: PathBuf, offset: u64, length: u64, destination: PathBuf },
     Verify { image: PathBuf },
@@ -88,6 +91,8 @@ fn scan(r: &mut impl Read, mut out: Option<&mut dyn Write>) -> Result<u64> {
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Command::List => list_disks(),
+        Command::Bitmap{volume} => analysis::bitmap(&volume),
+        Command::Plan{disk,size} => analysis::plan(&disk,size.as_deref()),
         Command::Inspect{volume} => inspect_volume(&volume),
         Command::Read{image,offset,length,destination} => read_range(&image,offset,length,&destination),
         Command::Dump{source,image,offline}=>dump(&source,&image,offline).context("dump failed; incomplete output may remain"),
@@ -212,7 +217,8 @@ fn disk_number(s:&str)->Result<u32> {
 }
 #[cfg(windows)]
 fn ps(script:&str)->Result<String>{
-    let o=std::process::Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",script]).output()?;
+    let script=format!("[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); {}",script);
+    let o=std::process::Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",&script]).output()?;
     ensure!(o.status.success(),"PowerShell failed: {}",String::from_utf8_lossy(&o.stderr));
     Ok(String::from_utf8(o.stdout)?.trim().to_string())
 }
@@ -247,7 +253,7 @@ fn inspect_volume(volume:&str)->Result<()> {
         let b=volume.as_bytes();
         ensure!(b.len()==2 && b[0].is_ascii_alphabetic() && b[1]==b':',"use a drive letter such as C:");
         let letter=b[0].to_ascii_uppercase() as char;
-        let script=format!("$ErrorActionPreference='Stop'; $v=Get-Volume -DriveLetter '{0}'; $p=Get-Partition -DriveLetter '{0}'; $d=$p | Get-Disk; $v | Select-Object DriveLetter,FileSystem,Size,SizeRemaining,HealthStatus | Format-List; $p | Select-Object DiskNumber,PartitionNumber,Offset,Size | Format-List; $d | Select-Object Number,PartitionStyle,IsBoot,IsSystem | Format-List; if ($v.FileSystem -eq 'NTFS') {{ try {{ Get-PartitionSupportedSize -DriveLetter '{0}' | Format-List }} catch {{ Write-Warning 'Minimum size unavailable' }} }}",letter);
+        let script=format!("$ErrorActionPreference='Stop'; $v=Get-Volume -DriveLetter '{0}'; $p=Get-Partition -DriveLetter '{0}'; $d=$p | Get-Disk; $v | Select-Object DriveLetter,FileSystem,Size,SizeRemaining,HealthStatus | Format-List; $p | Select-Object DiskNumber,PartitionNumber,Offset,Size | Format-List; $d | Select-Object Number,PartitionStyle,IsBoot,IsSystem | Format-List; if ($v.FileSystem -eq 'NTFS') {{ try {{ Get-PartitionSupportedSize -DriveLetter '{0}' | Format-List }} catch {{ Write-Warning ('Minimum size unavailable: ' + $_.Exception.Message + ' [' + $_.FullyQualifiedErrorId + ']') }} }}",letter);
         println!("{}",ps(&script)?);
         println!("SizeMin is advisory for the current partition, not a guaranteed restore size.");
     }
