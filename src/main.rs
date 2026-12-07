@@ -16,7 +16,7 @@ struct Cli { #[command(subcommand)] cmd: Command }
 enum Command {
     Dump { source: PathBuf, image: PathBuf, #[arg(long)] offline: bool, #[arg(long)] online: bool, #[arg(long)] smart: bool, #[arg(long,default_value_t=3)] level:i32, #[arg(long,default_value_t=0)] threads:usize },
     List,
-    Clone { source:String, target:String, #[arg(long)] dry_run:bool, #[arg(long)] offline:bool, #[arg(long)] confirm:Option<String> },
+    Clone { source:String, target:String, #[arg(long)] dry_run:bool, #[arg(long)] offline:bool, #[arg(long)] online:bool, #[arg(long)] overwrite:bool, #[arg(long)] prepare_target:bool, #[arg(long)] confirm:Option<String> },
     Vss { #[command(subcommand)] action: vss::Action },
     Bitmap { volume: String },
     Plan { disk: String, #[arg(long)] size: Option<String> },
@@ -126,7 +126,7 @@ fn verify_file(image:&Path,threads:usize)->Result<()>{
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Command::List => list_disks(),
-        Command::Clone{source,target,dry_run,offline,confirm}=>clone::run(&source,&target,dry_run,offline,confirm.as_deref()),
+        Command::Clone{source,target,dry_run,offline,online,overwrite,prepare_target,confirm}=>clone::run(&source,&target,dry_run,offline,confirm.as_deref(),online,overwrite,prepare_target),
         Command::Vss{action} => vss::run(action),
         Command::Bitmap{volume} => analysis::bitmap(&volume),
         Command::Plan{disk,size} => analysis::plan(&disk,size.as_deref()),
