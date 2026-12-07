@@ -8,3 +8,5 @@
 - Later: GUI, physical restore with explicit identity confirmation, recovery media. No production claims until destructive-operation safety and recovery tests pass.
 
 - 0.3.1: native NTFS bitmap statistics, fixed-offset advisory capacity planner, detailed SizeMin errors. No live backup or actual resizing; allocation map is not persisted. Validate on Windows/XCP-ng before 0.3.2 VSS.
+
+- 0.3.2: VSS diagnostic via CIM ClientAccessible, explicit creation consent, boot sector/bitmap read, exact-ID cleanup; no writer coordination, no online dump. Next: writer-aware VSS requester and consistent multi-volume snapshot set, compare allocation map and geometry, then smart dump. Evidence 0.3.1: XCP-ng Windows NTFS 20,941,055 total clusters, 4 KiB clusters; bitmap vs fsutil differs by 12 clusters/48 KiB; reserved storage explains ~5.94 GiB discrepancy. Fixed-offset estimate 74.21 GiB, 75 GiB passes estimate, 70 GiB fails. Hardware offline dump remains unvalidated.
