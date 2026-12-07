@@ -1,12 +1,13 @@
-# DiskDump 0.2.0 (experimental)
-Portable Rust disk imaging tool. Not for production. Regular-file dump/restore on Windows and Linux; physical capture only for offline, kernel-read-only whole Linux block devices with exclusive open. Never writes physical disks. Windows physical capture is intentionally disabled pending native locking/VSS. Use ordinary local paths and stable inputs; outputs must not exist. Failed operations can leave partial files.
-
+# DiskDump 0.3.0 (experimental)
+Portable Rust disk imaging tool. Not for production. Regular-file dump/restore on Windows and Linux; physical capture restricted to offline, already read-only whole disks. No physical writes, no live system capture, no automatic disk state changes. Windows additionally rejects boot/system disks and checks disk identity and size before and after opening. Do not change production disk flags. A privileged concurrent change remains outside the consistency guarantee.
+ 
 ```
 diskdump list
+diskdump inspect C:
 diskdump dump test.img test.ddr
 diskdump verify test.ddr
 diskdump info test.ddr
 diskdump restore test.ddr restored.img
 diskdump read test.ddr 0 4096 first-sector.bin
 ```
-Range offsets and lengths are bytes. Full archive verification precedes range extraction; an in-memory index locates requested records. DDR v1 remains compatible. For a disposable, unmounted, already kernel-read-only Linux lab disk only: `sudo diskdump dump /dev/sdX test.ddr --offline` (replace sdX after verifying identity). Do not change production disk flags. Exclusive open is an additional safeguard, not a guarantee against privileged concurrent changes. Compare restored files using cmp or Get-FileHash. Build/test: cargo build --release; cargo test. Portable packages in GitHub Actions.
+Windows inspect reports filesystem, volume size/free space, partition layout and advisory NTFS supported minimum size. It is not an allocation bitmap or a snapshot. Physical capture: from elevated PowerShell, use `diskdump dump diskN backup.ddr --offline` only for a disposable already offline/read-only non-system disk, replacing N after checking identity. A Windows disk may reject raw access while offline; fail closed. Linux: `sudo diskdump dump /dev/sdX backup.ddr --offline` only for a disposable unmounted kernel-read-only disk. Outputs must not exist; failures may leave partial files. Keep all inputs stable. DDR v1 remains compatible. VSS, NTFS smart capture, persistent index, resume and shrink are pending. Portable packages in Actions. 
