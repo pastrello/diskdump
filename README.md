@@ -1,4 +1,4 @@
-# DiskDump 0.3.3 (experimental)
+# DiskDump 0.3.4 (experimental)
 Portable Rust disk imaging tool. Not for production. Regular-file dump/restore on Windows and Linux; physical capture restricted to offline, already read-only whole disks. No physical writes, no live system capture, no automatic disk state changes. Windows additionally rejects boot/system disks and checks disk identity and size before and after opening. Do not change production disk flags. A privileged concurrent change remains outside the consistency guarantee.
  
 ```
@@ -20,3 +20,6 @@ Run `diskdump vss check` to list services, writers, providers and shadow storage
 
 ## Experimental online smart volume capture
 Elevated PowerShell on a disposable lab VM: `diskdump dump C: D:\windows.ddr --online --smart`. D: must be on a separate local physical/virtual disk, not another partition of the source disk. The destination directory must exist and the file must not exist. No UNC/network support in this version. Check shadow storage and destination free space first. This captures a single NTFS volume from a ClientAccessible VSS snapshot (no writer coordination), not a bootable whole disk. Free clusters are represented as zero except mandatory first/last MiB and trailing sectors. DDR v2 includes bitmap and persistent record offsets. Full verification and cleanup follow capture. Restore writes only a new regular RAW file, not a physical disk. No resizing, application-consistency guarantee, encryption, or production use. Failed capture may leave a partial file; hard termination may leave a snapshot. Verify and restore remain compatible with DDR v1.
+
+## 0.3.4 hotfix
+Extended DASD read is enabled only on the read-only VSS snapshot handle. The final MiB is probed before writing the archive. Any failure aborts with offset/length diagnostics; no missing sector is silently zero-filled. Failed 0.3.3 archives are incomplete and must not be restored or resumed. Use a new filename for retesting.
