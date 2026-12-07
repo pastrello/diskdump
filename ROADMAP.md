@@ -6,3 +6,5 @@
 - 0.5: VHD/VHDX/QCOW2/RAW export; XCP-ng/Proxmox/Hyper-V profiles.
 - 0.6: read-only mounting (NBD Linux, evaluate Windows virtual disk driver), EXT4 support.
 - Later: GUI, physical restore with explicit identity confirmation, recovery media. No production claims until destructive-operation safety and recovery tests pass.
+
+- 0.3.1: native NTFS bitmap statistics, fixed-offset advisory capacity planner, detailed SizeMin errors. No live backup or actual resizing; allocation map is not persisted. Validate on Windows/XCP-ng before 0.3.2 VSS.
