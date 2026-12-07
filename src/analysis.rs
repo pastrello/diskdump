@@ -82,7 +82,7 @@ mod native {
         let cluster=u64::from(sectors)*u64::from(bytes);
         ensure!(cluster>0,"invalid cluster size");
         let f=OpenOptions::new().read(true).share_mode(7).open(format!(r"\\.\{}:",letter))?;
-        scan_handle(&f,cluster,&format!("{}:",letter),false)
+        scan_handle(&f,cluster,&format!("{}:",letter),false,None)
     }
     pub(super) fn snapshot(path:&str)->Result<()> {
         use std::io::Read;
@@ -95,9 +95,9 @@ mod native {
         ensure!(matches!(bytes,512|1024|2048|4096) && sectors.is_power_of_two(),"unsupported NTFS geometry");
         let cluster=bytes*sectors;
         println!("Snapshot boot sector BLAKE3: {}",blake3::hash(&boot));
-        scan_handle(&f,cluster,path,true)
+        scan_handle(&f,cluster,path,true,None)
     }
-    fn scan_handle(f:&std::fs::File,cluster:u64,label:&str,snapshot:bool)->Result<()> {
+    pub(super) fn scan_handle(f:&std::fs::File,cluster:u64,label:&str,snapshot:bool,mut map:Option<&mut Vec<u8>>)->Result<()> {
         let mut buf=vec![0u8;1024*1024+16];
         let mut next=0u64; let mut allocated=0u64; let mut last=None; let mut expected_total=None;
         loop {
@@ -109,7 +109,7 @@ mod native {
             let base=u64::try_from(i64::from_le_bytes(buf[..8].try_into()?))?;
             let bits=u64::try_from(i64::from_le_bytes(buf[8..16].try_into()?))?;
             let end=base.checked_add(bits).context("bitmap overflow")?;
-            if let Some(t)=expected_total {ensure!(t==end,"volume geometry changed during scan");} else {expected_total=Some(end);}
+            if let Some(t)=expected_total {ensure!(t==end,"volume geometry changed during scan");} else {expected_total=Some(end); if let Some(m)=map.as_deref_mut() { let len=end.checked_add(7).context("bitmap size overflow")?/8; ensure!(len<=256*1024*1024,"bitmap exceeds 256 MiB limit"); m.resize(len as usize,0); }}
             ensure!(base<=next && next<=end,"bitmap gap");
             let available=bits.min(u64::from(got-16)*8);
             let stop=base.checked_add(available).context("bitmap overflow")?;
@@ -117,7 +117,7 @@ mod native {
             for lcn in next..stop {
                 let i=lcn-base;
                 if buf[16+(i/8) as usize] & (1u8 << (i%8)) !=0 {
-                    allocated+=1; last=Some(lcn);
+                    allocated+=1; last=Some(lcn); if let Some(m)=map.as_deref_mut() {m[(lcn/8) as usize]|=1u8<<(lcn%8);}
                 }
             }
             next=stop;
@@ -137,6 +137,8 @@ mod native {
 }
 #[cfg(windows)]
 pub(crate) fn snapshot_bitmap(path:&str)->Result<()> {native::snapshot(path)}
+#[cfg(windows)]
+pub(crate) fn capture_map(f:&std::fs::File,cluster:u64,path:&str)->Result<Vec<u8>> {let mut map=Vec::new(); native::scan_handle(f,cluster,path,true,Some(&mut map))?; Ok(map)}
 pub fn bitmap(volume:&str)->Result<()> {
     #[cfg(windows)]
     {native::run(volume)}
