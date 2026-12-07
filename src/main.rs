@@ -1,5 +1,6 @@
 mod analysis;
 mod vss;
+mod smart;
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, Subcommand};
 use std::{fs::{File, OpenOptions}, io::{Read, Write, BufReader, BufWriter, Seek, SeekFrom}, path::{Path, PathBuf}};
@@ -10,7 +11,7 @@ const BLOCK: usize = 4 * 1024 * 1024;
 struct Cli { #[command(subcommand)] cmd: Command }
 #[derive(Subcommand)]
 enum Command {
-    Dump { source: PathBuf, image: PathBuf, #[arg(long)] offline: bool },
+    Dump { source: PathBuf, image: PathBuf, #[arg(long)] offline: bool, #[arg(long)] online: bool, #[arg(long)] smart: bool },
     List,
     Vss { #[command(subcommand)] action: vss::Action },
     Bitmap { volume: String },
@@ -98,18 +99,19 @@ fn main() -> Result<()> {
         Command::Plan{disk,size} => analysis::plan(&disk,size.as_deref()),
         Command::Inspect{volume} => inspect_volume(&volume),
         Command::Read{image,offset,length,destination} => read_range(&image,offset,length,&destination),
-        Command::Dump{source,image,offline}=>dump(&source,&image,offline).context("dump failed; incomplete output may remain"),
+        Command::Dump{source,image,offline,online,smart}=>{ensure!(online==smart && !(offline && online),"online and smart must be used together; conflicts with offline"); if online {smart::dump_online(&source,&image)} else {dump(&source,&image,offline)}.context("dump failed; incomplete output may remain")},
         Command::Verify{image}|Command::Info{image}=>{
             let f=input(&image)?; let stored=f.metadata()?.len();
-            let size=scan(&mut BufReader::new(f),None)?;
-            println!("DDR v1 experimental; logical bytes: {size}; archive bytes: {stored}; verified"); Ok(())
+            let mut reader=BufReader::new(f); let v2=is_v2(&mut reader)?; let size=if v2 {smart::scan(&mut reader,None,None)?} else {scan(&mut reader,None)?};
+            println!("DDR v{} experimental; logical bytes: {size}; archive bytes: {stored}; verified",if v2 {2}else{1}); Ok(())
         }
         Command::Restore{image,destination}=>{
             let mut reader=BufReader::new(input(&image)?);
-            scan(&mut reader,None)?;
+            let v2=is_v2(&mut reader)?;
+            if v2 {smart::scan(&mut reader,None,None)?;} else {scan(&mut reader,None)?;}
             reader.seek(SeekFrom::Start(0))?;
             let mut w=BufWriter::new(output(&destination)?);
-            let size=scan(&mut reader,Some(&mut w))?;
+            let size=if v2 {smart::scan(&mut reader,Some(&mut w),None)?}else{scan(&mut reader,Some(&mut w))?};
             w.flush()?; w.get_ref().sync_all()?;
             println!("Restored {size} bytes"); Ok(())
         }
@@ -177,6 +179,7 @@ fn source_file(p: &Path, offline: bool) -> Result<(File,u64,bool)> {
 // Verify the complete archive before extracting a range; use the same open handle.
 fn read_range(image:&Path,offset:u64,length:u64,destination:&Path)->Result<()> {
     let mut f=BufReader::new(input(image)?);
+    if is_v2(&mut f)? {let size=smart::scan(&mut f,None,None)?; let end=offset.checked_add(length).context("range overflow")?; ensure!(end<=size,"range outside image"); f.seek(SeekFrom::Start(0))?; let mut w=BufWriter::new(output(destination)?); smart::scan(&mut f,Some(&mut w),Some((offset,end)))?; w.flush()?; w.get_ref().sync_all()?; return Ok(());}
     let size=scan(&mut f,None)?;
     let end=offset.checked_add(length).context("range overflow")?;
     ensure!(end<=size,"range outside image");
@@ -274,3 +277,5 @@ mod windows_tests {
         assert!(disk_number("disk1;foo").is_err());
     }
 }
+
+fn is_v2(r:&mut (impl Read+Seek))->Result<bool>{let mut magic=[0;8];r.read_exact(&mut magic)?;r.seek(SeekFrom::Start(0))?;Ok(&magic==smart::MAGIC2)}
