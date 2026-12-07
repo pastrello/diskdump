@@ -99,15 +99,28 @@ mod win {
     use super::*;
     use std::{fs::{File,OpenOptions},os::windows::fs::OpenOptionsExt};
     #[derive(Debug,PartialEq,Eq)]
-    struct Disk{number:u32,size:u64,sector:u64,physical:u64,id:String,offline:bool,readonly:bool,boot:bool,system:bool,parts:u32,bus:String,style:String}
+    struct Disk{number:u32,size:u64,sector:u64,physical:u64,id:String,offline:bool,readonly:bool,boot:bool,system:bool,parts:u32,bus:String,style:String,model:String}
     fn info(n:u32)->Result<Disk>{
-        let script=format!("$ErrorActionPreference='Stop'; $d=Get-Disk -Number {n}; $p=@(Get-Partition -DiskNumber {n} -ErrorAction SilentlyContinue); [Console]::WriteLine(($d.Number,$d.Size,$d.LogicalSectorSize,$d.PhysicalSectorSize,$d.UniqueId,$d.IsOffline,$d.IsReadOnly,$d.IsBoot,$d.IsSystem,$d.NumberOfPartitions,$d.BusType,$d.PartitionStyle -join '|')); foreach($x in $p) {{ [Console]::Error.WriteLine(('Partition '+$x.PartitionNumber+' '+$x.Type+' '+$x.Offset+' '+$x.Size)) }}");
-        let out=crate::ps(&script)?;let p:Vec<_>=out.split('|').collect();ensure!(p.len()==12,"invalid disk inventory");
+        let script=format!("$ErrorActionPreference='Stop'; $d=Get-Disk -Number {n}; $p=@(Get-Partition -DiskNumber {n} -ErrorAction SilentlyContinue); [Console]::WriteLine(($d.Number,$d.Size,$d.LogicalSectorSize,$d.PhysicalSectorSize,$d.UniqueId,$d.IsOffline,$d.IsReadOnly,$d.IsBoot,$d.IsSystem,$d.NumberOfPartitions, $d.BusType,$d.PartitionStyle,$d.FriendlyName -join '|')); foreach($x in $p) {{ [Console]::Error.WriteLine(('Partition '+$x.PartitionNumber+' '+$x.Type+' '+$x.Offset+' '+$x.Size)) }}");
+        let out=crate::ps(&script)?;let p:Vec<_>=out.split('|').collect();ensure!(p.len()==13,"invalid disk inventory");
         let boolean=|s:&str|->Result<bool>{match s.to_ascii_lowercase().as_str(){"true"=>Ok(true),"false"=>Ok(false),_=>anyhow::bail!("unknown disk flag")}};
-        let d=Disk{number:p[0].parse()?,size:p[1].parse()?,sector:p[2].parse()?,physical:p[3].parse()?,id:p[4].trim().to_string(),offline:boolean(p[5])?,readonly:boolean(p[6])?,boot:boolean(p[7])?,system:boolean(p[8])?,parts:p[9].parse()?,bus:p[10].to_string(),style:p[11].to_string()};
+        let d=Disk{number:p[0].parse()?,size:p[1].parse()?,sector:p[2].parse()?,physical:p[3].parse()?,id:p[4].trim().to_string(),offline:boolean(p[5])?,readonly:boolean(p[6])?,boot:boolean(p[7])?,system:boolean(p[8])?,parts:p[9].parse()?,bus:p[10].to_string(),style:p[11].to_string(),model:p[12].to_string()};
         ensure!(d.number==n && !d.id.is_empty(),"missing disk identity");Ok(d)
     }
     fn open(n:u32,write:bool)->Result<File>{Ok(OpenOptions::new().read(true).write(write).share_mode(if write{0}else{1}).open(format!(r"\\.\PhysicalDrive{n}"))?)}
+    fn check_handle(f:&File,d:&Disk)->Result<()>{
+        use std::{ffi::c_void,os::windows::io::AsRawHandle};
+        #[link(name="kernel32")]
+        extern "system" {fn DeviceIoControl(h:*mut c_void,code:u32,input:*const c_void,ilen:u32,output:*mut c_void,olen:u32,returned:*mut u32,overlapped:*mut c_void)->i32;}
+        let mut info=[0u32;3];let mut got=0;
+        let ok=unsafe{DeviceIoControl(f.as_raw_handle(),0x002d1080,std::ptr::null(),0,info.as_mut_ptr().cast(),12,&mut got,std::ptr::null_mut())};
+        if ok==0{return Err(std::io::Error::last_os_error()).context("query opened disk number");}
+        ensure!(got==12 && info[0]==7 && info[1]==d.number && info[2]==u32::MAX,"opened handle is not expected whole disk");
+        let mut size=0i64;
+        let ok=unsafe{DeviceIoControl(f.as_raw_handle(),0x0007405c,std::ptr::null(),0,(&mut size as *mut i64).cast(),8,&mut got,std::ptr::null_mut())};
+        if ok==0{return Err(std::io::Error::last_os_error()).context("query opened disk length");}
+        ensure!(got==8 && size>0 && size as u64==d.size,"opened disk size differs");Ok(())
+    }
     struct SyncFile(File);
     impl Read for SyncFile{fn read(&mut self,b:&mut [u8])->std::io::Result<usize>{self.0.read(b)}}
     impl Write for SyncFile{fn write(&mut self,b:&[u8])->std::io::Result<usize>{self.0.write(b)}fn flush(&mut self)->std::io::Result<()>{self.0.sync_all()}}
@@ -117,13 +130,14 @@ mod win {
         let s=info(sn)?;let t=info(tn)?;
         println!("Source: {s:#?}\nTarget: {t:#?}");
         ensure!(s.id!=t.id,"duplicate disk identity");
+        ensure!([&s,&t].iter().all(|d| {let m=d.model.to_ascii_lowercase(); matches!(d.bus.as_str(),"Virtual"|"File Backed Virtual") || m.contains("xensrc pv") || m.contains("qemu harddisk") || m.contains("vmware virtual") || m.contains("msft virtual") }),"this experimental clone only accepts recognized virtual disk models");
         ensure!(s.sector==t.sector && s.physical==t.physical && matches!(s.sector,512|4096),"sector geometry differs or unsupported");
         ensure!(t.size>=s.size,"target smaller than source; shrink not implemented");
         ensure!(!t.boot && !t.system && t.offline && !t.readonly && t.parts==0 && t.style=="RAW","target must be offline writable uninitialized RAW disk with zero partitions");
         ensure!(s.offline && s.readonly && !s.boot && !s.system,"source must be offline read-only non-running disk; use separate helper VM");
         ensure!(matches!(s.style.as_str(),"GPT"|"MBR"),"unsupported source partition style");
         let token=blake3::hash(format!("{}|{}|{}|{}|{}|{}",s.number,s.id,s.size,t.number,t.id,t.size).as_bytes()).to_hex().to_string();
-        let mut src=open(sn,false)?;
+        let mut src=open(sn,false)?;check_handle(&src,&s)?;
         ensure!(info(sn)?==s && info(tn)?==t,"disk inventory changed");
         let plan=layout(&mut src,s.size,t.size,s.sector)?;
         println!("Layout {}; source bytes {}; target bytes {}; {} GPT patch regions",plan.kind,s.size,t.size,plan.patches.len());
@@ -131,12 +145,13 @@ mod win {
         if dry_run {println!("DRY RUN: no destination write handle opened");return Ok(());}
         ensure!(offline && confirm==Some(token.as_str()),"requires --offline and exact --confirm token from dry-run");
         ensure!(info(sn)?==s && info(tn)?==t,"disk identity/state changed before opening target");
-        let mut dst=SyncFile(open(tn,true).context("exclusive target open failed; no write performed")?);
+        let mut dst=SyncFile(open(tn,true).context("exclusive target open failed; no write performed")?);check_handle(&dst.0,&t)?;check_handle(&src,&s)?;
         ensure!(info(sn)?==s && info(tn)?==t,"disk identity/state changed after opening target");
         // Require blank edge sectors, independently of Windows partition inventory.
         let edge=1024*1024usize;
         ensure!(t.size>=2*edge as u64,"target too small");
         ensure!(read_at(&mut dst,0,edge)?.iter().all(|&b|b==0) && read_at(&mut dst,t.size-edge as u64,edge)?.iter().all(|&b|b==0),"target edge regions are not blank");
+        ensure!(info(sn)?==s && info(tn)?==t,"disk state changed during preflight");
         eprintln!("WARNING: destructive write to confirmed disk {tn}; keep original disconnected when booting clone");
         let started=std::time::Instant::now();
         transfer(&mut src,&mut dst,s.size,t.size,s.sector,&plan)?;
