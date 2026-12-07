@@ -1,13 +1,42 @@
 name: CI
-on: [push, pull_request]
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
 jobs:
   test:
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-22.04
+            platform: linux-x86_64
+          - os: windows-latest
+            platform: windows-x86_64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test
       - run: cargo build --release
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          mkdir -p dist
+          tar -czf "dist/diskdump-$version-linux-x86_64.tar.gz" -C target/release diskdump -C ../.. README.md docs/FORMAT.md
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS.txt)
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          New-Item -ItemType Directory dist | Out-Null
+          $zip = "diskdump-$version-windows-x86_64.zip"
+          Compress-Archive -Path target/release/diskdump.exe,README.md,docs/FORMAT.md -DestinationPath "dist/$zip"
+          $hash = (Get-FileHash "dist/$zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zip" | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: diskdump-${{ matrix.platform }}
+          path: dist/*
+          retention-days: 7
