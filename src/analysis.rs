@@ -82,7 +82,7 @@ mod native {
         let cluster=u64::from(sectors)*u64::from(bytes);
         ensure!(cluster>0,"invalid cluster size");
         let f=OpenOptions::new().read(true).share_mode(7).open(format!(r"\\.\{}:",letter))?;
-        scan_handle(&f,cluster,&format!("{}:",letter),false,None)
+        scan_handle(&f,cluster,&format!("{}:",letter),false,None).map(|_|())
     }
     pub(super) fn snapshot(path:&str)->Result<()> {
         use std::io::Read;
@@ -95,9 +95,9 @@ mod native {
         ensure!(matches!(bytes,512|1024|2048|4096) && sectors.is_power_of_two(),"unsupported NTFS geometry");
         let cluster=bytes*sectors;
         println!("Snapshot boot sector BLAKE3: {}",blake3::hash(&boot));
-        scan_handle(&f,cluster,path,true,None)
+        scan_handle(&f,cluster,path,true,None).map(|_|())
     }
-    pub(super) fn scan_handle(f:&std::fs::File,cluster:u64,label:&str,snapshot:bool,mut map:Option<&mut Vec<u8>>)->Result<()> {
+    pub(super) fn scan_handle(f:&std::fs::File,cluster:u64,label:&str,snapshot:bool,mut map:Option<&mut Vec<u8>>)->Result<u64> {
         let mut buf=vec![0u8;1024*1024+16];
         let mut next=0u64; let mut allocated=0u64; let mut last=None; let mut expected_total=None;
         loop {
@@ -132,13 +132,13 @@ mod native {
         println!("Allocated bytes: {}",allocated.checked_mul(cluster).context("size overflow")?);
         println!("Last allocated LCN: {}",last.map(|v|v.to_string()).unwrap_or_else(||"none".into()));
         if snapshot {println!("Bitmap read from snapshot device; application consistency not established.");} else {println!("Live bitmap is advisory and may change during scan; not suitable for backup without a consistent snapshot.");}
-        Ok(())
+        Ok(next)
     }
 }
 #[cfg(windows)]
 pub(crate) fn snapshot_bitmap(path:&str)->Result<()> {native::snapshot(path)}
 #[cfg(windows)]
-pub(crate) fn capture_map(f:&std::fs::File,cluster:u64,path:&str)->Result<Vec<u8>> {let mut map=Vec::new(); native::scan_handle(f,cluster,path,true,Some(&mut map))?; Ok(map)}
+pub(crate) fn capture_map(f:&std::fs::File,cluster:u64,path:&str)->Result<(Vec<u8>,u64)> {let mut map=Vec::new(); let total=native::scan_handle(f,cluster,path,true,Some(&mut map))?; Ok((map,total))}
 pub fn bitmap(volume:&str)->Result<()> {
     #[cfg(windows)]
     {native::run(volume)}
