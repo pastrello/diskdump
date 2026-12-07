@@ -1,7 +1,7 @@
 # Roadmap
 - 0.1: file-backed DDR proof of concept; Windows/Linux CI.
 - 0.2: disk listing on Windows/Linux, gated Linux offline read-only capture, verified range extraction with transient index; Windows physical capture, persistent index, checkpoint/resume and independent extractor remain pending.
-- 0.3: native Windows disk access/locking, NTFS allocation bitmap and VSS consistent capture; preserve GPT/EFI/MSR/recovery and detect multi-disk boot.
+- 0.3: experimental Windows offline read-only physical capture with pre/post-open identity checks, volume inspection and advisory NTFS minimum size. Native volume locking, NTFS allocation bitmap, VSS consistent capture, multi-disk boot detection and hardware validation remain pending; complete before online system capture.
 - 0.4: shrink only on disposable copy/overlay using mature filesystem tools; plan minimum size, preserve source, validate filesystem and boot. Acceptance: 500 GB Windows disk with 90 GB allocated to 120 GB virtual disk when feasible; Proxmox boot test. Never silently truncate or delete files.
 - 0.5: VHD/VHDX/QCOW2/RAW export; XCP-ng/Proxmox/Hyper-V profiles.
 - 0.6: read-only mounting (NBD Linux, evaluate Windows virtual disk driver), EXT4 support.
