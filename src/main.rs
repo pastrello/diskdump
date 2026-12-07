@@ -1,4 +1,5 @@
 mod analysis;
+mod vss;
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, Subcommand};
 use std::{fs::{File, OpenOptions}, io::{Read, Write, BufReader, BufWriter, Seek, SeekFrom}, path::{Path, PathBuf}};
@@ -11,6 +12,7 @@ struct Cli { #[command(subcommand)] cmd: Command }
 enum Command {
     Dump { source: PathBuf, image: PathBuf, #[arg(long)] offline: bool },
     List,
+    Vss { #[command(subcommand)] action: vss::Action },
     Bitmap { volume: String },
     Plan { disk: String, #[arg(long)] size: Option<String> },
     Inspect { #[arg(default_value="C:")] volume: String },
@@ -91,6 +93,7 @@ fn scan(r: &mut impl Read, mut out: Option<&mut dyn Write>) -> Result<u64> {
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Command::List => list_disks(),
+        Command::Vss{action} => vss::run(action),
         Command::Bitmap{volume} => analysis::bitmap(&volume),
         Command::Plan{disk,size} => analysis::plan(&disk,size.as_deref()),
         Command::Inspect{volume} => inspect_volume(&volume),
