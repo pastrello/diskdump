@@ -45,28 +45,39 @@ fn block_data(r:&mut (impl Read+Seek),h:&Header,pos:u64,n:usize)->Result<(Vec<u8
     Ok((data,read))
 }
 #[cfg(test)]
-pub fn write_image(r:&mut (impl Read+Seek),w:&mut impl Write,h:&Header)->Result<()> {write_parallel(r,w,h,&crate::engine::Engine::new(3,1)?)}
+pub fn write_image(r:&mut (impl Read+Seek+Send),w:&mut impl Write,h:&Header)->Result<()> {write_parallel(r,w,h,&crate::engine::Engine::new(3,1)?)}
 pub fn write_parallel(r:&mut (impl Read+Seek),w:&mut impl Write,h:&Header,engine:&crate::engine::Engine)->Result<()> {
     let header=h.encode()?;w.write_all(&header)?;
     let mut hash=blake3::Hasher::new();hash.update(&header);
     let mut pos=0;let mut read=0;let mut offsets=Vec::new();let mut filepos=header.len() as u64;
     ensure!(h.size.div_ceil(BLOCK)<=4_000_000,"too many blocks");
     let mut progress=crate::engine::Progress::new("Capture",h.size);
-    while pos<h.size {
-        let mut batch=Vec::new();let mut next=pos;
-        for _ in 0..engine.threads {
-            if next==h.size{break;}
-            let n=(h.size-next).min(BLOCK) as usize;
-            let (data,bytes)=block_data(r,h,next,n)?;read+=bytes;next+=n as u64;batch.push(data);
+    let mut next=0u64;
+    crate::engine::pipeline(
+        ||{
+            if next==h.size{return Ok(None);}
+            let mut batch=Vec::new();let mut bytes=0;
+            for _ in 0..engine.threads {
+                if next==h.size{break;}
+                let n=(h.size-next).min(BLOCK) as usize;
+                let (data,b)=block_data(r,h,next,n)?;bytes+=b;next+=n as u64;batch.push(data);
+            }
+            Ok(Some((batch,bytes)))
+        },
+        |(batch,bytes)|Ok((engine.compress(batch)?,bytes)),
+        |(blocks,bytes)|{
+            read+=bytes;
+            for (data,digest,payload) in blocks {
+                offsets.push(filepos);
+                w.write_all(&(payload.len() as u32).to_le_bytes())?;
+                w.write_all(digest.as_bytes())?;w.write_all(&payload)?;
+                hash.update(&data);filepos+=36+payload.len() as u64;pos+=data.len() as u64;
+                progress.update(pos,&format!("source read {:.2} GiB; archive {:.2} GiB",read as f64/1073741824.0,filepos as f64/1073741824.0));
+            }
+            Ok(())
         }
-        for (data,digest,payload) in engine.compress(batch)? {
-            offsets.push(filepos);
-            w.write_all(&(payload.len() as u32).to_le_bytes())?;
-            w.write_all(digest.as_bytes())?;w.write_all(&payload)?;
-            hash.update(&data);filepos+=36+payload.len() as u64;pos+=data.len() as u64;
-            progress.update(pos,&format!("source read {:.2} GiB; archive {:.2} GiB",read as f64/1073741824.0,filepos as f64/1073741824.0));
-        }
-    }
+    )?;
+    ensure!(pos==h.size,"incomplete capture");
     progress.finish();
     eprintln!("[Finalize] Writing index and digest...");
     for off in offsets {let b=off.to_le_bytes();w.write_all(&b)?;hash.update(&b);}
@@ -74,29 +85,83 @@ pub fn write_parallel(r:&mut (impl Read+Seek),w:&mut impl Write,h:&Header,engine
     eprintln!("\nSource bytes read: {read}");
     Ok(())
 }
-pub fn scan(r:&mut (impl Read+Seek),mut out:Option<&mut dyn Write>,range:Option<(u64,u64)>)->Result<u64>{
+pub fn scan(r:&mut (impl Read+Seek+Send),out:Option<&mut dyn Write>,range:Option<(u64,u64)>)->Result<u64>{
+    scan_with(r,out,range,&crate::engine::Engine::new(3,0)?)
+}
+pub fn scan_with(r:&mut (impl Read+Seek+Send),mut out:Option<&mut dyn Write>,range:Option<(u64,u64)>,engine:&crate::engine::Engine)->Result<u64>{
     let h=Header::read(r)?;let header=h.encode()?;
     let (start,end)=range.unwrap_or((0,h.size));ensure!(start<=end && end<=h.size,"range outside image");
     ensure!(h.size.div_ceil(BLOCK)<=4_000_000,"too many blocks");
     let mut hash=blake3::Hasher::new();hash.update(&header);
-    let mut offsets=Vec::new();let mut pos=0;
+    let mut offsets=Vec::new();let mut pos=0;let mut next=0;
     let mut progress=crate::engine::Progress::new(if out.is_some() {"Extract"}else{"Verify"},h.size);
-    while pos<h.size {
-        offsets.push(r.stream_position()?);
-        let n=(h.size-pos).min(BLOCK) as usize;
-        let len=crate::u32read(r)? as usize;ensure!(len<=BLOCK as usize+65536,"invalid payload length");
-        let mut digest=[0;32];r.read_exact(&mut digest)?;
-        let data=if len==0{vec![0;n]}else{let mut p=vec![0;len];r.read_exact(&mut p)?;zstd::bulk::decompress(&p,n)?};
-        ensure!(data.len()==n && blake3::hash(&data).as_bytes()==&digest,"block integrity failure");
-        hash.update(&data);
-        if let Some(w)=out.as_deref_mut(){let a=start.max(pos);let b=end.min(pos+n as u64);if a<b{w.write_all(&data[(a-pos) as usize..(b-pos) as usize])?;}}
-        pos+=n as u64;progress.update(pos,"checking block hashes");
-    }
+    crate::engine::pipeline(
+        ||{
+            if next==h.size{return Ok(None);}
+            let mut records=Vec::new();let mut indices=Vec::new();
+            for _ in 0..engine.threads {
+                if next==h.size{break;}
+                indices.push(r.stream_position()?);
+                let n=(h.size-next).min(BLOCK) as usize;
+                records.push(crate::engine::read_record(r,n)?);next+=n as u64;
+            }
+            Ok(Some((records,indices)))
+        },
+        |(records,indices)|Ok((engine.decode(records)?,indices)),
+        |(blocks,indices)|{
+            offsets.extend(indices);
+            for data in blocks {
+                hash.update(&data);
+                let n=data.len() as u64;
+                if let Some(w)=out.as_deref_mut(){let a=start.max(pos);let b=end.min(pos+n);if a<b{w.write_all(&data[(a-pos) as usize..(b-pos) as usize])?;}}
+                pos+=n;progress.update(pos,"checking block hashes");
+            }
+            Ok(())
+        }
+    )?;
+    ensure!(pos==h.size,"incomplete verification");
     for off in offsets {let actual=crate::u64read(r)?;ensure!(actual==off,"index mismatch");hash.update(&actual.to_le_bytes());}
     let mut digest=[0;32];r.read_exact(&mut digest)?;ensure!(hash.finalize().as_bytes()==&digest,"global integrity failure");
     ensure!(r.read(&mut [0;1])?==0,"trailing bytes");
     progress.finish();
     Ok(h.size)
+}
+// Explicit local verification only: do not claim that unread blocks or global digest were checked.
+pub fn indexed_read(r:&mut (impl Read+Seek),offset:u64,length:u64,w:&mut impl Write)->Result<()> {
+    let h=Header::read(r)?;
+    let header_end=r.stream_position()?;
+    let end=offset.checked_add(length).context("range overflow")?;
+    ensure!(end<=h.size,"range outside image");
+    let count=h.size.div_ceil(BLOCK);
+    ensure!(count<=4_000_000,"too many blocks");
+    let file_end=r.seek(SeekFrom::End(0))?;
+    let index=file_end.checked_sub(count*8+32).context("truncated index")?;
+    ensure!(index>=header_end,"index overlaps header");
+    r.seek(SeekFrom::Start(index))?;
+    let mut offsets=Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let off=crate::u64read(r)?;
+        ensure!(off>=header_end && off<index,"invalid index entry");
+        if i==0 {ensure!(off==header_end,"invalid first record");}
+        if let Some(prev)=offsets.last(){ensure!(off>=*prev+36,"unordered index");}
+        offsets.push(off);
+    }
+    if length==0{return Ok(());}
+    for block in offset/BLOCK..=(end-1)/BLOCK {
+        let pos=block*BLOCK;
+        let n=(h.size-pos).min(BLOCK) as usize;
+        let off=offsets[block as usize];
+        let next=offsets.get(block as usize+1).copied().unwrap_or(index);
+        r.seek(SeekFrom::Start(off))?;
+        let rec=crate::engine::read_record(r,n)?;
+        ensure!(r.stream_position()?==next,"record boundary mismatch");
+        let (n,digest,payload)=rec;
+        let data=if payload.is_empty(){vec![0;n]}else{zstd::bulk::decompress(&payload,n)?};
+        ensure!(data.len()==n && blake3::hash(&data).as_bytes()==&digest,"block integrity failure");
+        let a=offset.max(pos)-pos;let b=end.min(pos+n as u64)-pos;
+        w.write_all(&data[a as usize..b as usize])?;
+    }
+    Ok(())
 }
 #[cfg(test)]
 mod tests{
@@ -166,7 +231,7 @@ pub fn dump_online(source:&std::path::Path,dest:&std::path::Path,engine:&crate::
         })?;
         // Snapshot is no longer needed; release it before the full archive reread.
         let mut reader=std::io::BufReader::new(crate::input(&dest)?);
-        scan(&mut reader,None,None)?;
+        scan_with(&mut reader,None,None,engine)?;
         println!("DDR v2 archive verified: {}",dest.display());
         Ok(())
     }
