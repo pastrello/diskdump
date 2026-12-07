@@ -97,3 +97,64 @@ mod tests{
         let i=image.len()-33;image[i]^=1;assert!(scan(&mut Cursor::new(&image),None,None).is_err());
     }
 }
+
+pub fn dump_online(source:&std::path::Path,dest:&std::path::Path)->Result<()> {
+    #[cfg(windows)]
+    {
+        use std::{fs::OpenOptions,os::windows::fs::OpenOptionsExt,io::BufWriter};
+        let volume=source.to_str().context("invalid volume")?;
+        let b=volume.as_bytes();ensure!(b.len()==2 && b[0].is_ascii_alphabetic() && b[1]==b':',"use C: or another NTFS drive letter");
+        let letter=b[0].to_ascii_uppercase() as char;
+        // Limit the prototype to a new file in a local, existing directory on another disk.
+        let parent=dest.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+        let parent=parent.canonicalize()?;
+        let name=dest.file_name().context("missing output file name")?;
+        let text=parent.to_str().context("invalid destination")?;
+        let plain=text.strip_prefix(r"\\?\").unwrap_or(text);
+        let p=plain.as_bytes();
+        ensure!(p.len()>=3 && p[0].is_ascii_alphabetic() && p[1]==b':' && p[2]==b'\\',"destination must be a local drive");
+        let target=p[0].to_ascii_uppercase() as char;
+        ensure!(target!=letter,"destination must be on another disk");
+        let script=format!("$ErrorActionPreference='Stop'; $s=Get-Partition -DriveLetter '{}'; $t=Get-Partition -DriveLetter '{}'; if($s.DiskNumber -eq $t.DiskNumber) {{ throw 'Destination is on source disk' }}; if((Get-Volume -DriveLetter '{}').FileSystem -notin @('NTFS','ReFS','exFAT')) {{ throw 'Unsupported destination filesystem' }}; [Console]::WriteLine($t.DiskNumber)",letter,target,target);
+        let _=crate::ps(&script)?;
+        let dest=std::path::Path::new(plain).join(name);
+        ensure!(!dest.exists(),"destination already exists");
+        crate::vss::with_shadow(volume,|path,id|{
+            let mut f=OpenOptions::new().read(true).share_mode(7).open(path)?;
+            let mut boot=[0u8;4096];f.read_exact(&mut boot)?;
+            ensure!(&boot[3..11]==b"NTFS    ","not NTFS");
+            let sector=u64::from(u16::from_le_bytes([boot[11],boot[12]]));
+            let spc=u64::from(boot[13]);
+            ensure!(matches!(sector,512|1024|2048|4096) && spc.is_power_of_two(),"unsupported sector geometry");
+            let cluster=sector*spc;
+            let sectors=u64::from_le_bytes(boot[40..48].try_into()?);
+            // NTFS BPB sector count excludes the final backup boot sector on typical volumes.
+            // Query device length, rather than guessing from BPB.
+            let size=volume_length(&f)?;
+            let declared=sectors.checked_mul(sector).context("NTFS geometry overflow")?;
+            ensure!(size>=declared && size-declared<=cluster*2 && size%sector==0,"device and NTFS geometry disagree");
+            let (map,count)=crate::analysis::capture_map(&f,cluster,path)?;
+            let h=Header{size,cluster,count,map};h.validate()?;
+            println!("Snapshot {id}; NTFS volume only; no writer coordination; logical bytes {size}");
+            let mut w=BufWriter::new(crate::output(&dest)?);
+            write_image(&mut f,&mut w,&h)?;
+            w.flush()?;w.get_ref().sync_all()?;drop(w);
+            let mut reader=std::io::BufReader::new(crate::input(&dest)?);
+            scan(&mut reader,None,None)?;
+            println!("DDR v2 archive verified: {}",dest.display());
+            Ok(())
+        })
+    }
+    #[cfg(not(windows))]
+    {let _=(source,dest);anyhow::bail!("online smart capture is Windows only")}
+}
+#[cfg(windows)]
+fn volume_length(f:&std::fs::File)->Result<u64>{
+    use std::{ffi::c_void,os::windows::io::AsRawHandle};
+    #[link(name="kernel32")]
+    extern "system" {fn DeviceIoControl(h:*mut c_void,code:u32,input:*const c_void,ilen:u32,output:*mut c_void,olen:u32,returned:*mut u32,overlapped:*mut c_void)->i32;}
+    let mut len=0i64;let mut got=0;
+    let ok=unsafe{DeviceIoControl(f.as_raw_handle(),0x0007405c,std::ptr::null(),0,(&mut len as *mut i64).cast(),8,&mut got,std::ptr::null_mut())};
+    if ok==0{return Err(std::io::Error::last_os_error().into());}
+    ensure!(got==8 && len>0,"invalid device length");Ok(len as u64)
+}
