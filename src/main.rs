@@ -2,6 +2,7 @@ mod analysis;
 mod vss;
 mod smart;
 mod engine;
+mod sparse;
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, Subcommand};
 use std::{fs::{File, OpenOptions}, io::{Read, Write, BufReader, BufWriter, Seek, SeekFrom}, path::{Path, PathBuf}};
@@ -18,10 +19,10 @@ enum Command {
     Bitmap { volume: String },
     Plan { disk: String, #[arg(long)] size: Option<String> },
     Inspect { #[arg(default_value="C:")] volume: String },
-    Read { image: PathBuf, offset: u64, length: u64, destination: PathBuf },
-    Verify { image: PathBuf },
+    Read { image: PathBuf, offset: u64, length: u64, destination: PathBuf, #[arg(long)] fast:bool },
+    Verify { image: PathBuf, #[arg(long,default_value_t=0)] threads:usize },
     Info { image: PathBuf },
-    Restore { image: PathBuf, destination: PathBuf },
+    Restore { image: PathBuf, destination: PathBuf, #[arg(long)] sparse:bool, #[arg(long,default_value_t=0)] threads:usize },
 }
 fn input(p: &Path) -> Result<File> {
     ensure!(std::fs::symlink_metadata(p)?.file_type().is_file(), "regular files only");
@@ -49,20 +50,30 @@ fn dump(source: &Path, image: &Path, offline: bool, engine:&engine::Engine) -> R
     let mut total=blake3::Hasher::new();
     total.update(MAGIC); total.update(&size.to_le_bytes());
     let mut progress=engine::Progress::new("Capture",size);
-    while left>0 {
-        let mut batch=Vec::new();let mut remaining=left;
-        for _ in 0..engine.threads {
-            if remaining==0{break;}
-            let n=remaining.min(BLOCK as u64) as usize;
-            let mut data=vec![0;n];r.read_exact(&mut data)?;remaining-=n as u64;batch.push(data);
+    let mut remaining=size;
+    engine::pipeline(
+        ||{
+            if remaining==0{return Ok(None);}
+            let mut batch=Vec::new();
+            for _ in 0..engine.threads {
+                if remaining==0{break;}
+                let n=remaining.min(BLOCK as u64) as usize;
+                let mut data=vec![0;n];r.read_exact(&mut data)?;remaining-=n as u64;batch.push(data);
+            }
+            Ok(Some(batch))
+        },
+        |batch|engine.compress(batch),
+        |blocks|{
+            for (data,hash,payload) in blocks {
+                total.update(&data);
+                w.write_all(&(payload.len() as u32).to_le_bytes())?;
+                w.write_all(hash.as_bytes())?;w.write_all(&payload)?;
+                left-=data.len() as u64;progress.update(size-left,"logical throughput");
+            }
+            Ok(())
         }
-        for (data,hash,payload) in engine.compress(batch)? {
-            total.update(&data);
-            w.write_all(&(payload.len() as u32).to_le_bytes())?;
-            w.write_all(hash.as_bytes())?;w.write_all(&payload)?;
-            left-=data.len() as u64;progress.update(size-left,"logical throughput");
-        }
-    }
+    )?;
+    ensure!(left==0,"incomplete capture");
     progress.finish();
     if regular { ensure!(r.read(&mut [0;1])?==0,"source grew during capture"); }
     w.write_all(total.finalize().as_bytes())?;
@@ -70,31 +81,45 @@ fn dump(source: &Path, image: &Path, offline: bool, engine:&engine::Engine) -> R
     eprintln!("\nDump complete");
     Ok(())
 }
-fn scan(r: &mut impl Read, mut out: Option<&mut dyn Write>) -> Result<u64> {
-    let mut magic=[0;8]; r.read_exact(&mut magic)?;
-    ensure!(&magic==MAGIC,"invalid DDR signature");
+fn scan(r:&mut (impl Read+Send),out:Option<&mut dyn Write>)->Result<u64>{
+    scan_with(r,out,&engine::Engine::new(3,0)?)
+}
+fn scan_with(r:&mut (impl Read+Send),mut out:Option<&mut dyn Write>,engine:&engine::Engine)->Result<u64>{
+    let mut magic=[0;8];r.read_exact(&mut magic)?;ensure!(&magic==MAGIC,"invalid DDR signature");
     let size=u64read(r)?;
-    let mut total=blake3::Hasher::new();
-    total.update(MAGIC); total.update(&size.to_le_bytes());
-    let mut left=size;
-    while left>0 {
-        let n=left.min(BLOCK as u64) as usize;
-        let len=u32read(r)? as usize;
-        ensure!(len<=BLOCK+65536,"invalid payload length");
-        let mut hash=[0;32]; r.read_exact(&mut hash)?;
-        let data=if len==0 { vec![0;n] } else {
-            let mut payload=vec![0;len]; r.read_exact(&mut payload)?;
-            zstd::bulk::decompress(&payload,n)?
-        };
-        ensure!(data.len()==n && blake3::hash(&data).as_bytes()==&hash,"block integrity failure");
-        total.update(&data);
-        if let Some(w)=out.as_deref_mut() { w.write_all(&data)?; }
-        left-=n as u64;
-    }
-    let mut digest=[0;32]; r.read_exact(&mut digest)?;
-    ensure!(total.finalize().as_bytes()==&digest,"global integrity failure");
-    ensure!(r.read(&mut [0;1])?==0,"unexpected trailing bytes");
-    Ok(size)
+    let mut total=blake3::Hasher::new();total.update(MAGIC);total.update(&size.to_le_bytes());
+    let mut left=size;let mut remaining=size;
+    let mut progress=engine::Progress::new(if out.is_some(){"Restore"}else{"Verify"},size);
+    engine::pipeline(
+        ||{
+            if remaining==0{return Ok(None);}
+            let mut batch=Vec::new();
+            for _ in 0..engine.threads {
+                if remaining==0{break;}
+                let n=remaining.min(BLOCK as u64) as usize;
+                batch.push(engine::read_record(r,n)?);remaining-=n as u64;
+            }
+            Ok(Some(batch))
+        },
+        |batch|engine.decode(batch),
+        |blocks|{
+            for data in blocks{
+                total.update(&data);
+                if let Some(w)=out.as_deref_mut(){w.write_all(&data)?;}
+                left-=data.len() as u64;progress.update(size-left,"checking block hashes");
+            }
+            Ok(())
+        }
+    )?;
+    ensure!(left==0,"incomplete verification");
+    let mut digest=[0;32];r.read_exact(&mut digest)?;ensure!(total.finalize().as_bytes()==&digest,"global integrity failure");
+    ensure!(r.read(&mut [0;1])?==0,"unexpected trailing bytes");progress.finish();Ok(size)
+}
+fn verify_file(image:&Path,threads:usize)->Result<()>{
+    let f=input(image)?;let stored=f.metadata()?.len();
+    let mut reader=BufReader::new(f);let v2=is_v2(&mut reader)?;let engine=engine::Engine::new(3,threads)?;
+    let size=if v2{smart::scan_with(&mut reader,None,None,&engine)?}else{scan_with(&mut reader,None,&engine)?};
+    println!("DDR v{} experimental; logical bytes: {size}; archive bytes: {stored}; verified",if v2{2}else{1});Ok(())
 }
 fn main() -> Result<()> {
     match Cli::parse().cmd {
@@ -103,22 +128,20 @@ fn main() -> Result<()> {
         Command::Bitmap{volume} => analysis::bitmap(&volume),
         Command::Plan{disk,size} => analysis::plan(&disk,size.as_deref()),
         Command::Inspect{volume} => inspect_volume(&volume),
-        Command::Read{image,offset,length,destination} => read_range(&image,offset,length,&destination),
+        Command::Read{image,offset,length,destination,fast} => read_range(&image,offset,length,&destination,fast),
         Command::Dump{source,image,offline,online,smart,level,threads}=>{ensure!(online==smart && !(offline && online),"online and smart must be used together; conflicts with offline"); let start=std::time::Instant::now(); let engine=engine::Engine::new(level,threads)?; println!("ZSTD level {}; compression workers {}",engine.level,engine.threads); let result=if online {smart::dump_online(&source,&image,&engine)} else {dump(&source,&image,offline,&engine)}; eprintln!("Total elapsed: {} ({})",engine::duration(start.elapsed()),if result.is_ok(){"PASS"}else{"FAIL"}); result.context("dump failed; incomplete output may remain")},
-        Command::Verify{image}|Command::Info{image}=>{
-            let f=input(&image)?; let stored=f.metadata()?.len();
-            let mut reader=BufReader::new(f); let v2=is_v2(&mut reader)?; let size=if v2 {smart::scan(&mut reader,None,None)?} else {scan(&mut reader,None)?};
-            println!("DDR v{} experimental; logical bytes: {size}; archive bytes: {stored}; verified",if v2 {2}else{1}); Ok(())
-        }
-        Command::Restore{image,destination}=>{
+        Command::Verify{image,threads}=>verify_file(&image,threads),
+        Command::Info{image}=>verify_file(&image,0),
+        Command::Restore{image,destination,sparse,threads}=>{
             let mut reader=BufReader::new(input(&image)?);
-            let v2=is_v2(&mut reader)?;
-            if v2 {smart::scan(&mut reader,None,None)?;} else {scan(&mut reader,None)?;}
+            let v2=is_v2(&mut reader)?;let engine=engine::Engine::new(3,threads)?;
+            // Validate before opening destination, then validate again during extraction.
+            if v2 {smart::scan_with(&mut reader,None,None,&engine)?;}else{scan_with(&mut reader,None,&engine)?;}
             reader.seek(SeekFrom::Start(0))?;
-            let mut w=BufWriter::new(output(&destination)?);
-            let size=if v2 {smart::scan(&mut reader,Some(&mut w),None)?}else{scan(&mut reader,Some(&mut w))?};
-            w.flush()?; w.get_ref().sync_all()?;
-            println!("Restored {size} bytes"); Ok(())
+            let mut w=crate::sparse::Output::new(output(&destination)?,sparse)?;
+            let size=if v2 {smart::scan_with(&mut reader,Some(&mut w),None,&engine)?}else{scan_with(&mut reader,Some(&mut w),&engine)?};
+            w.finish(size)?;
+            println!("Restored {size} logical bytes");Ok(())
         }
     }
 }
@@ -182,8 +205,9 @@ fn source_file(p: &Path, offline: bool) -> Result<(File,u64,bool)> {
 }
 // Build a bounded in-memory index from the existing DDR v1 stream, without changing its format.
 // Verify the complete archive before extracting a range; use the same open handle.
-fn read_range(image:&Path,offset:u64,length:u64,destination:&Path)->Result<()> {
+fn read_range(image:&Path,offset:u64,length:u64,destination:&Path,fast:bool)->Result<()> {
     let mut f=BufReader::new(input(image)?);
+    if fast {ensure!(is_v2(&mut f)?,"fast indexed read requires DDR v2"); eprintln!("WARNING: indexed read checks selected block hashes only; run verify for full integrity.");let mut w=BufWriter::new(output(destination)?);smart::indexed_read(&mut f,offset,length,&mut w)?;w.flush()?;w.get_ref().sync_all()?;return Ok(());}
     if is_v2(&mut f)? {let size=smart::scan(&mut f,None,None)?; let end=offset.checked_add(length).context("range overflow")?; ensure!(end<=size,"range outside image"); f.seek(SeekFrom::Start(0))?; let mut w=BufWriter::new(output(destination)?); smart::scan(&mut f,Some(&mut w),Some((offset,end)))?; w.flush()?; w.get_ref().sync_all()?; return Ok(());}
     let size=scan(&mut f,None)?;
     let end=offset.checked_add(length).context("range overflow")?;
