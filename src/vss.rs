@@ -81,7 +81,10 @@ mod win {
             operation(&path,&shadow.id)?;
             Ok(())
         })();
+        eprintln!("[VSS cleanup] Removing owned snapshot {}...",shadow.id);
+        let cleanup_start=std::time::Instant::now();
         let cleanup=shadow.remove();
+        eprintln!("[VSS cleanup] Elapsed {}",crate::engine::duration(cleanup_start.elapsed()));
         match (probe,cleanup) {
             (Ok(()),Ok(()))=>{println!("VSS operation and cleanup PASS");Ok(())},
             (Err(e),Ok(()))=>Err(e),
