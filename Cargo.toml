@@ -1,6 +1,6 @@
 [package]
 name = "diskdump"
-version = "0.3.4"
+version = "0.3.5"
 edition = "2021"
 
 [dependencies]
@@ -8,6 +8,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 blake3 = "1"
 zstd = "0.13"
+rayon = "1.10"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
