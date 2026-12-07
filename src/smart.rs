@@ -282,3 +282,20 @@ mod tail_tests {
         assert_eq!(out.len(),h.size as usize);assert_eq!(&out[out.len()-512..],&[42;512]);
     }
 }
+
+#[cfg(test)]
+mod indexed_tests {
+    use super::*;use std::io::Cursor;
+    #[test]fn index_crosses_blocks(){
+        let size=8*1024*1024+512;
+        let h=Header{size,cluster:4096,count:2048,map:vec![255;256]};
+        let mut bytes=vec![1;size as usize];bytes[BLOCK as usize..].fill(2);
+        let mut image=Vec::new();write_parallel(&mut Cursor::new(&bytes),&mut image,&h,&crate::engine::Engine::new(3,4).unwrap()).unwrap();
+        let mut extracted=Vec::new();indexed_read(&mut Cursor::new(&image),BLOCK-17,34,&mut extracted).unwrap();
+        assert_eq!(extracted,&bytes[BLOCK as usize-17..BLOCK as usize+17]);
+        scan(&mut Cursor::new(&image),None,None).unwrap();
+        let index=image.len()-32-3*8;image[index..index+8].fill(0);
+        assert!(indexed_read(&mut Cursor::new(&image),0,1,&mut Vec::new()).is_err());
+        assert!(scan(&mut Cursor::new(&image),None,None).is_err());
+    }
+}
