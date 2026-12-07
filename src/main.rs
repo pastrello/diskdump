@@ -95,9 +95,11 @@ fn main() -> Result<()> {
             println!("DDR v1 experimental; logical bytes: {size}; archive bytes: {stored}; verified"); Ok(())
         }
         Command::Restore{image,destination}=>{
-            scan(&mut BufReader::new(input(&image)?),None)?;
+            let mut reader=BufReader::new(input(&image)?);
+            scan(&mut reader,None)?;
+            reader.seek(SeekFrom::Start(0))?;
             let mut w=BufWriter::new(output(&destination)?);
-            let size=scan(&mut BufReader::new(input(&image)?),Some(&mut w))?;
+            let size=scan(&mut reader,Some(&mut w))?;
             w.flush()?; w.get_ref().sync_all()?;
             println!("Restored {size} bytes"); Ok(())
         }
@@ -174,7 +176,7 @@ fn read_range(image:&Path,offset:u64,length:u64,destination:&Path)->Result<()> {
         let record=f.stream_position()?;
         let len=u32read(&mut f)? as u64;
         ensure!(len<=BLOCK as u64+65536,"invalid payload length");
-        if pos+n>offset && pos<end {
+        if length>0 && pos+n>offset && pos<end {
             ensure!(selected.len()<1_000_000,"range index limit");
             selected.push((pos,n,record));
         }
