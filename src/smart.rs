@@ -239,7 +239,7 @@ pub fn dump_online(source:&std::path::Path,dest:&std::path::Path,engine:&crate::
     {let _=(source,dest,engine);anyhow::bail!("online smart capture is Windows only")}
 }
 #[cfg(windows)]
-fn volume_length(f:&std::fs::File)->Result<u64>{
+pub(crate) fn volume_length(f:&std::fs::File)->Result<u64>{
     use std::{ffi::c_void,os::windows::io::AsRawHandle};
     #[link(name="kernel32")]
     extern "system" {fn DeviceIoControl(h:*mut c_void,code:u32,input:*const c_void,ilen:u32,output:*mut c_void,olen:u32,returned:*mut u32,overlapped:*mut c_void)->i32;}
@@ -250,7 +250,7 @@ fn volume_length(f:&std::fs::File)->Result<u64>{
 }
 
 #[cfg(windows)]
-fn allow_extended_read(f:&std::fs::File)->Result<()> {
+pub(crate) fn allow_extended_read(f:&std::fs::File)->Result<()> {
     use std::{ffi::c_void,os::windows::io::AsRawHandle};
     #[link(name="kernel32")]
     extern "system" {fn DeviceIoControl(h:*mut c_void,code:u32,input:*const c_void,ilen:u32,output:*mut c_void,olen:u32,returned:*mut u32,overlapped:*mut c_void)->i32;}
