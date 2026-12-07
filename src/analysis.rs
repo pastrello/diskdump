@@ -82,6 +82,22 @@ mod native {
         let cluster=u64::from(sectors)*u64::from(bytes);
         ensure!(cluster>0,"invalid cluster size");
         let f=OpenOptions::new().read(true).share_mode(7).open(format!(r"\\.\{}:",letter))?;
+        scan_handle(&f,cluster,&format!("{}:",letter),false)
+    }
+    pub(super) fn snapshot(path:&str)->Result<()> {
+        use std::io::Read;
+        let mut f=OpenOptions::new().read(true).share_mode(7).open(path)?;
+        let mut boot=[0u8;4096];
+        f.read_exact(&mut boot).context("read snapshot boot sector")?;
+        ensure!(&boot[3..11]==b"NTFS    ","snapshot boot sector is not NTFS");
+        let bytes=u64::from(u16::from_le_bytes([boot[11],boot[12]]));
+        let sectors=u64::from(boot[13]);
+        ensure!(matches!(bytes,512|1024|2048|4096) && sectors.is_power_of_two(),"unsupported NTFS geometry");
+        let cluster=bytes*sectors;
+        println!("Snapshot boot sector BLAKE3: {}",blake3::hash(&boot));
+        scan_handle(&f,cluster,path,true)
+    }
+    fn scan_handle(f:&std::fs::File,cluster:u64,label:&str,snapshot:bool)->Result<()> {
         let mut buf=vec![0u8;1024*1024+16];
         let mut next=0u64; let mut allocated=0u64; let mut last=None; let mut expected_total=None;
         loop {
@@ -108,17 +124,19 @@ mod native {
             if next==end {break;}
             ensure!(ok==0,"bitmap response ended prematurely");
         }
-        println!("Volume: {}: (NTFS)",letter);
+        println!("Volume: {} (NTFS)",label);
         println!("Bytes per cluster: {cluster}");
         println!("Total clusters: {next}");
         println!("Allocated clusters: {allocated}");
         println!("Free clusters: {}",next-allocated);
         println!("Allocated bytes: {}",allocated.checked_mul(cluster).context("size overflow")?);
         println!("Last allocated LCN: {}",last.map(|v|v.to_string()).unwrap_or_else(||"none".into()));
-        println!("Live bitmap is advisory and may change during scan; not suitable for backup without a consistent snapshot.");
+        if snapshot {println!("Bitmap read from snapshot device; application consistency not established.");} else {println!("Live bitmap is advisory and may change during scan; not suitable for backup without a consistent snapshot.");}
         Ok(())
     }
 }
+#[cfg(windows)]
+pub(crate) fn snapshot_bitmap(path:&str)->Result<()> {native::snapshot(path)}
 pub fn bitmap(volume:&str)->Result<()> {
     #[cfg(windows)]
     {native::run(volume)}
