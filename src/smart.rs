@@ -44,21 +44,31 @@ fn block_data(r:&mut (impl Read+Seek),h:&Header,pos:u64,n:usize)->Result<(Vec<u8
     }
     Ok((data,read))
 }
-pub fn write_image(r:&mut (impl Read+Seek),w:&mut impl Write,h:&Header)->Result<()> {
+#[cfg(test)]
+pub fn write_image(r:&mut (impl Read+Seek),w:&mut impl Write,h:&Header)->Result<()> {write_parallel(r,w,h,&crate::engine::Engine::new(3,1)?)}
+pub fn write_parallel(r:&mut (impl Read+Seek),w:&mut impl Write,h:&Header,engine:&crate::engine::Engine)->Result<()> {
     let header=h.encode()?;w.write_all(&header)?;
     let mut hash=blake3::Hasher::new();hash.update(&header);
     let mut pos=0;let mut read=0;let mut offsets=Vec::new();let mut filepos=header.len() as u64;
     ensure!(h.size.div_ceil(BLOCK)<=4_000_000,"too many blocks");
+    let mut progress=crate::engine::Progress::new("Capture",h.size);
     while pos<h.size {
-        let n=(h.size-pos).min(BLOCK) as usize;
-        let (data,bytes)=block_data(r,h,pos,n)?;read+=bytes;
-        let payload=if data.iter().all(|&b|b==0){Vec::new()}else{zstd::bulk::compress(&data,3)?};
-        offsets.push(filepos);
-        w.write_all(&(payload.len() as u32).to_le_bytes())?;
-        w.write_all(blake3::hash(&data).as_bytes())?;w.write_all(&payload)?;
-        hash.update(&data);filepos+=36+payload.len() as u64;pos+=n as u64;
-        eprint!("\rLogical {pos}/{} bytes; source read {read} bytes",h.size);
+        let mut batch=Vec::new();let mut next=pos;
+        for _ in 0..engine.threads {
+            if next==h.size{break;}
+            let n=(h.size-next).min(BLOCK) as usize;
+            let (data,bytes)=block_data(r,h,next,n)?;read+=bytes;next+=n as u64;batch.push(data);
+        }
+        for (data,digest,payload) in engine.compress(batch)? {
+            offsets.push(filepos);
+            w.write_all(&(payload.len() as u32).to_le_bytes())?;
+            w.write_all(digest.as_bytes())?;w.write_all(&payload)?;
+            hash.update(&data);filepos+=36+payload.len() as u64;pos+=data.len() as u64;
+            progress.update(pos,&format!("source read {:.2} GiB; archive {:.2} GiB",read as f64/1073741824.0,filepos as f64/1073741824.0));
+        }
     }
+    progress.finish();
+    eprintln!("[Finalize] Writing index and digest...");
     for off in offsets {let b=off.to_le_bytes();w.write_all(&b)?;hash.update(&b);}
     w.write_all(hash.finalize().as_bytes())?;w.flush()?;
     eprintln!("\nSource bytes read: {read}");
@@ -70,6 +80,7 @@ pub fn scan(r:&mut (impl Read+Seek),mut out:Option<&mut dyn Write>,range:Option<
     ensure!(h.size.div_ceil(BLOCK)<=4_000_000,"too many blocks");
     let mut hash=blake3::Hasher::new();hash.update(&header);
     let mut offsets=Vec::new();let mut pos=0;
+    let mut progress=crate::engine::Progress::new(if out.is_some() {"Extract"}else{"Verify"},h.size);
     while pos<h.size {
         offsets.push(r.stream_position()?);
         let n=(h.size-pos).min(BLOCK) as usize;
@@ -79,11 +90,12 @@ pub fn scan(r:&mut (impl Read+Seek),mut out:Option<&mut dyn Write>,range:Option<
         ensure!(data.len()==n && blake3::hash(&data).as_bytes()==&digest,"block integrity failure");
         hash.update(&data);
         if let Some(w)=out.as_deref_mut(){let a=start.max(pos);let b=end.min(pos+n as u64);if a<b{w.write_all(&data[(a-pos) as usize..(b-pos) as usize])?;}}
-        pos+=n as u64;
+        pos+=n as u64;progress.update(pos,"checking block hashes");
     }
     for off in offsets {let actual=crate::u64read(r)?;ensure!(actual==off,"index mismatch");hash.update(&actual.to_le_bytes());}
     let mut digest=[0;32];r.read_exact(&mut digest)?;ensure!(hash.finalize().as_bytes()==&digest,"global integrity failure");
     ensure!(r.read(&mut [0;1])?==0,"trailing bytes");
+    progress.finish();
     Ok(h.size)
 }
 #[cfg(test)]
@@ -98,7 +110,7 @@ mod tests{
     }
 }
 
-pub fn dump_online(source:&std::path::Path,dest:&std::path::Path)->Result<()> {
+pub fn dump_online(source:&std::path::Path,dest:&std::path::Path,engine:&crate::engine::Engine)->Result<()> {
     #[cfg(windows)]
     {
         use std::{fs::OpenOptions,os::windows::fs::OpenOptionsExt,io::BufWriter};
@@ -145,16 +157,21 @@ pub fn dump_online(source:&std::path::Path,dest:&std::path::Path)->Result<()> {
             println!("Extended DASD read enabled; final {} bytes readable (preflight PASS)",tail.len());
             println!("Snapshot {id}; NTFS volume only; no writer coordination; logical bytes {size}");
             let mut w=BufWriter::new(crate::output(&dest)?);
-            write_image(&mut f,&mut w,&h)?;
+            write_parallel(&mut f,&mut w,&h,engine)?;
+            eprintln!("[Finalize] Flushing archive to storage...");
+            let flush_start=std::time::Instant::now();
             w.flush()?;w.get_ref().sync_all()?;drop(w);
-            let mut reader=std::io::BufReader::new(crate::input(&dest)?);
-            scan(&mut reader,None,None)?;
-            println!("DDR v2 archive verified: {}",dest.display());
+            eprintln!("[Finalize] Storage sync completed in {}",crate::engine::duration(flush_start.elapsed()));
             Ok(())
-        })
+        })?;
+        // Snapshot is no longer needed; release it before the full archive reread.
+        let mut reader=std::io::BufReader::new(crate::input(&dest)?);
+        scan(&mut reader,None,None)?;
+        println!("DDR v2 archive verified: {}",dest.display());
+        Ok(())
     }
     #[cfg(not(windows))]
-    {let _=(source,dest);anyhow::bail!("online smart capture is Windows only")}
+    {let _=(source,dest,engine);anyhow::bail!("online smart capture is Windows only")}
 }
 #[cfg(windows)]
 fn volume_length(f:&std::fs::File)->Result<u64>{
