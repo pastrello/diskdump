@@ -1,4 +1,4 @@
-# DiskDump 0.3.5 (experimental)
+# DiskDump 0.3.6 (experimental)
 Portable Rust disk imaging tool. Not for production. Regular-file dump/restore on Windows and Linux; physical capture restricted to offline, already read-only whole disks. No physical writes, no live system capture, no automatic disk state changes. Windows additionally rejects boot/system disks and checks disk identity and size before and after opening. Do not change production disk flags. A privileged concurrent change remains outside the consistency guarantee.
  
 ```
@@ -26,3 +26,6 @@ Extended DASD read is enabled only on the read-only VSS snapshot handle. The fin
 
 ## 0.3.5 performance and progress
 `diskdump dump C: E:\\windows.ddr --online --smart --level 3 --threads 4` (use an existing destination on a separate disk). Level 1..19, default 3; threads 0=auto (up to 8), explicit 1..16. DDR v1 and v2 use bounded batches of independent 4 MiB blocks with parallel compression/hash, sequential input and ordered output. Memory grows with worker count and compression level. Capture and full verification display phase-local elapsed time, ETA and logical throughput. Flush and VSS cleanup are separately labeled; total elapsed includes all phases. Verification remains sequential and mandatory for online smart capture; snapshot is released before verification. ETA is estimated, not a guarantee of overall completion. Format unchanged.
+
+## 0.3.6 pipeline and restore
+Capture and verification use a reader, Rayon transform stage and ordered writer with two queues of one batch each. Each batch holds up to the configured worker count of 4 MiB blocks; several batches may be in flight. High compression levels increase memory use. `verify image.ddr --threads 4` and `restore image.ddr restored.img --threads 4 --sparse` support DDR v1/v2. Sparse restore skips zero 64 KiB ranges in a new file and preserves exact logical length; Windows requires sparse support, Linux allocation depends on filesystem. Restore still performs full verification before writing and again during extraction. `read image.ddr 0 4096 sector.bin --fast` uses the DDR v2 footer index and checks selected block hashes and record bounds only, not the global digest or unread blocks; use normal read or verify for full integrity. No format change. No production or bootability claims.
