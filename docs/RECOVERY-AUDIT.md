@@ -28,4 +28,6 @@ Windows x86_64, Cargo 1.99.0: baseline 17 tests passed; changed branch 20 tests 
 
 ## Next architecture decision
 
+CI evidence for code commit 7a0eead: [run 47982660132](https://github.com/pastrello/diskdump/actions/runs/47982660132) passed Windows 20/20 and Linux 18/18 tests, release builds and portable artifact uploads. Counts verified in both job logs. Lab remains pending; operator will manually copy Windows executables to XCP-ng and return inventory/results.
+
 Keep DDR's seekable verified reader and composite snapshot reader behind the same reconstruction path. A smaller destination needs a transformed filesystem and a new partition plan, not selective copying with truncation. Prefer a disposable staging disk/image and mature filesystem shrink tooling, followed by exact readback, filesystem validation and isolated boot. Validate tool support and minimum-size feasibility before selecting an implementation; a sparse 1 TB file remains a 1 TB logical disk. Do not promise 120/150 GB targets from allocated-byte counts alone. Expansion is also destination-only and must not require duplicate GPT IDs online beside the original.
