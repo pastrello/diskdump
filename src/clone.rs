@@ -68,17 +68,33 @@ pub fn layout(r:&mut (impl Read+Seek),source:u64,target:u64,sector:u64)->Result<
     // Clear old backup GPT, only outside the source usable range.
     Ok(Layout{kind:"GPT",patches:vec![(0,mbr),(sector,primary),(b_lba*sector,vec![0;(table_sectors*sector+sector) as usize]),(new_table*sector,table),(new_last*sector,backup)]})
 }
-pub fn transfer(src:&mut (impl Read+Seek),dst:&mut (impl Read+Write+Seek),size:u64,target:u64,sector:u64,plan:&Layout)->Result<()>{
-    let mut data=vec![0;4*1024*1024];let mut pos=0;let mut hash=blake3::Hasher::new();
+pub fn transfer(src:&mut (impl Read+Seek+Send),dst:&mut (impl Read+Write+Seek),size:u64,target:u64,sector:u64,plan:&Layout)->Result<()>{
+    let mut pos=0;let mut next=0;let mut hash=blake3::Hasher::new();
     let mut progress=crate::engine::Progress::new("Clone",target);
     src.seek(SeekFrom::Start(0))?;dst.seek(SeekFrom::Start(0))?;
-    // Expected digest covers every destination byte, including new zero space and GPT patches.
-    while pos<target{
-        let n=(target-pos).min(data.len() as u64) as usize;let b=&mut data[..n];b.fill(0);
-        if pos<size{let m=(size-pos).min(n as u64) as usize;src.read_exact(&mut b[..m]).with_context(||format!("source read at {pos}"))?;}
-        for (off,patch) in &plan.patches{let a=pos.max(*off);let z=(pos+n as u64).min(*off+patch.len() as u64);if a<z{b[(a-pos) as usize..(z-pos) as usize].copy_from_slice(&patch[(a-*off) as usize..(z-*off) as usize]);}}
-        dst.write_all(b).with_context(||format!("target write at {pos}"))?;hash.update(b);pos+=n as u64;progress.update(pos,"ordered raw copy");
-    }
+    crate::engine::pipeline(
+        ||{
+            if next==target{return Ok(None);}
+            let n=(target-next).min(4*1024*1024) as usize;
+            let mut data=vec![0;n];
+            if next<size{let m=(size-next).min(n as u64) as usize;src.read_exact(&mut data[..m]).with_context(||format!("source read at {next}"))?;}
+            let offset=next;next+=n as u64;Ok(Some((offset,data)))
+        },
+        |(offset,mut data)|{
+            for (off,patch) in &plan.patches{
+                let a=offset.max(*off);let z=(offset+data.len() as u64).min(*off+patch.len() as u64);
+                if a<z{data[(a-offset) as usize..(z-offset) as usize].copy_from_slice(&patch[(a-*off) as usize..(z-*off) as usize]);}
+            }
+            Ok((offset,data))
+        },
+        |(offset,data)|{
+            ensure!(offset==pos,"clone pipeline order mismatch");
+            dst.write_all(&data).with_context(||format!("target write at {pos}"))?;
+            hash.update(&data);pos+=data.len() as u64;progress.update(pos,"pipelined raw copy");Ok(())
+        }
+    )?;
+    ensure!(pos==target,"incomplete target write");
+    let mut data=vec![0;4*1024*1024];
     dst.flush()?;progress.finish();
     // Physical caller must sync before readback; file caller supplies a syncing wrapper.
     let expected=hash.finalize();let mut actual=blake3::Hasher::new();dst.seek(SeekFrom::Start(0))?;
@@ -88,11 +104,11 @@ pub fn transfer(src:&mut (impl Read+Seek),dst:&mut (impl Read+Write+Seek),size:u
     let verified=layout(dst,target,target,sector)?;ensure!(verified.kind==plan.kind,"destination partition layout mismatch");progress.finish();println!("Clone readback BLAKE3: {expected}");Ok(())
 }
 
-pub fn run(source:&str,target:&str,dry_run:bool,offline:bool,confirm:Option<&str>,online:bool,overwrite:bool,prepare:bool)->Result<()>{
+pub fn run(source:&str,target:&str,dry_run:bool,offline:bool,confirm:Option<&str>,online:bool,overwrite:bool,prepare:bool,smart:bool,resize:bool)->Result<()>{
     #[cfg(windows)]
-    {win::run(source,target,dry_run,offline,confirm,online,overwrite,prepare)}
+    {win::run(source,target,dry_run,offline,confirm,online,overwrite,prepare,smart,resize)}
     #[cfg(not(windows))]
-    {let _=(source,target,dry_run,offline,confirm,online,overwrite,prepare);anyhow::bail!("physical clone currently Windows only")}
+    {let _=(source,target,dry_run,offline,confirm,online,overwrite,prepare,smart,resize);anyhow::bail!("physical clone currently Windows only")}
 }
 #[cfg(windows)]
 mod win {
@@ -162,7 +178,7 @@ mod win {
         Ok(HotSpec{efi,ntfs,volume,metadata})
     }
     // Composite source: frozen NTFS snapshot, buffered EFI and GPT; all other sectors zero.
-    struct Composite{pos:u64,size:u64,regions:Vec<(u64,Vec<u8>)>,ntfs:(u64,u64),shadow:File}
+    struct Composite{pos:u64,size:u64,regions:Vec<(u64,Vec<u8>)>,ntfs:(u64,u64),shadow:File,map:Option<crate::smart::Header>,source_read:u64}
     impl Seek for Composite{
         fn seek(&mut self,p:SeekFrom)->std::io::Result<u64>{
             let v=match p{SeekFrom::Start(n)=>n as i128,SeekFrom::Current(n)=>self.pos as i128+n as i128,SeekFrom::End(n)=>self.size as i128+n as i128};
@@ -176,11 +192,11 @@ mod win {
             let p=self.pos;let end=p+n as u64;
             for (off,data) in &self.regions {let a=p.max(*off);let z=end.min(*off+data.len() as u64);if a<z{b[(a-p) as usize..(z-p) as usize].copy_from_slice(&data[(a-*off) as usize..(z-*off) as usize]);}}
             let a=p.max(self.ntfs.0);let z=end.min(self.ntfs.0+self.ntfs.1);
-            if a<z {self.shadow.seek(SeekFrom::Start(a-self.ntfs.0))?;self.shadow.read_exact(&mut b[(a-p) as usize..(z-p) as usize])?;}
+            if a<z {let n=(z-a) as usize; if let Some(h)=&self.map {let (data,read)=crate::smart::block_data(&mut self.shadow,h,a-self.ntfs.0,n).map_err(std::io::Error::other)?;b[(a-p) as usize..(z-p) as usize].copy_from_slice(&data);self.source_read+=read;}else{self.shadow.seek(SeekFrom::Start(a-self.ntfs.0))?;self.shadow.read_exact(&mut b[(a-p) as usize..(z-p) as usize])?;self.source_read+=n as u64;}}
             self.pos=end;Ok(n)
         }
     }
-    fn hot_clone(mut src:File,s:&Disk,t:&Disk,plan:&Layout,spec:HotSpec,overwrite:bool,prepare:bool)->Result<()>{
+    fn hot_clone(mut src:File,s:&Disk,t:&Disk,plan:&Layout,spec:HotSpec,overwrite:bool,prepare:bool,smart:bool,resize:bool)->Result<()>{
         let started=std::time::Instant::now();
         eprintln!("EXPERIMENTAL crash-consistent NTFS clone; EFI sampled separately; no application consistency guarantee");
         let efi=read_at(&mut src,spec.efi.0,spec.efi.1 as usize)?;
@@ -193,14 +209,24 @@ mod win {
             ensure!(&boot[3..11]==b"NTFS    ","snapshot is not NTFS");
             read_at(&mut shadow,spec.ntfs.1-1048576,1048576)?;
             ensure!(hot_spec(&mut src,s)?==spec && read_at(&mut src,spec.efi.0,spec.efi.1 as usize)?==efi,"source GPT or EFI changed during snapshot creation");
+            let map=if smart {
+                let sector=u64::from(u16::from_le_bytes([boot[11],boot[12]]));let spc=u64::from(boot[13]);
+                ensure!(sector==s.sector && spc.is_power_of_two(),"unsupported NTFS geometry");
+                let cluster=sector*spc;
+                let (map,count)=crate::analysis::capture_map(&shadow,cluster,path)?;
+                let h=crate::smart::Header{size:spec.ntfs.1,cluster,count,map};h.validate()?;Some(h)
+            }else{None};
             let mut regions=spec.metadata.clone();regions.push((spec.efi.0,efi.clone()));
-            let mut composite=Composite{pos:0,size:s.size,regions,ntfs:spec.ntfs,shadow};
+            let mut composite=Composite{pos:0,size:s.size,regions,ntfs:spec.ntfs,shadow,map,source_read:0};
             let mut dst=target_open(s,t,overwrite,prepare)?;
             transfer(&mut composite,&mut dst,s.size,t.size,s.sector,plan)?;
+            println!("NTFS source bytes read: {}; skipped: {}",composite.source_read,spec.ntfs.1.saturating_sub(composite.source_read));
             ensure!(hot_spec(&mut src,s)?==spec && read_at(&mut src,spec.efi.0,spec.efi.1 as usize)?==efi,"source GPT or EFI changed during clone; do not boot target");
             Ok(())
         })?;
-        println!("Online clone PASS; elapsed {}; independent boot validation required; target remains offline",crate::engine::duration(started.elapsed()));Ok(())
+        println!("Online clone PASS; elapsed {}; independent boot validation required; target remains offline",crate::engine::duration(started.elapsed()));
+        if resize {println!("Expansion deferred: boot clone alone, then use Windows native partition expansion. Never bring duplicate GPT IDs online alongside source.");}
+        Ok(())
     }
     fn partitions(n:u32)->Result<String>{
         crate::ps(&format!("$ErrorActionPreference='Stop'; $d=Get-Disk -Number {n}; if($d.NumberOfPartitions -gt 0) {{ Get-Partition -DiskNumber {n} | Format-Table PartitionNumber,DriveLetter,Type,GptType,Offset,Size -AutoSize | Out-String -Width 240 }}"))
@@ -238,6 +264,9 @@ mod win {
         if t.boot || t.system || t.readonly {blockers.push("target is boot/system or read-only");}
         if !t.offline && !prepare {blockers.push("target online: use --prepare-target or manually offline");}
         if (t.parts!=0 || t.style!="RAW") && !overwrite {blockers.push("target has existing layout: requires --overwrite");}
+        if smart && !online {blockers.push("smart currently requires online VSS source");}
+        if resize && !online {blockers.push("resize planning currently requires online clone");}
+        if resize && t.size<=s.size {blockers.push("resize currently supports larger target only");}
         if online {
             if offline || s.offline || !s.boot || !s.system || s.style!="GPT" || s.parts!=3 || s.sector!=512 {blockers.push("online prototype requires running single-disk GPT/EFI/MSR/NTFS, 512-byte sectors");}
         }else if !s.offline || !s.readonly || s.boot || s.system {blockers.push("offline clone requires offline read-only non-running source; use --online for running system");}
@@ -245,19 +274,20 @@ mod win {
         println!("--- Source partitions ---\n{}", partitions(sn)?);
         println!("--- Target partitions ---\n{}", partitions(tn)?);
         for b in &blockers {println!("BLOCK: {b}");}
-        let token=blake3::hash(format!("{:?}|{:?}|online={online}|overwrite={overwrite}|prepare={prepare}",s,t).as_bytes()).to_hex().to_string();
+        let token=blake3::hash(format!("{:?}|{:?}|online={online}|overwrite={overwrite}|prepare={prepare}|smart={smart}|resize={resize}",s,t).as_bytes()).to_hex().to_string();
         if !blockers.is_empty(){if dry_run {println!("DRY RUN: blocked; no changes");} anyhow::bail!("clone prerequisites not met");}
         let mut src=open(sn,false)?;check_handle(&src,&s)?;
         ensure!(info(sn)?==s && info(tn)?==t,"disk inventory changed");
         let plan=layout(&mut src,s.size,t.size,s.sector)?;
         let hot=if online{Some(hot_spec(&mut src,&s)?)}else{None};
         println!("Layout {}; source bytes {}; target bytes {}; {} GPT patch regions",plan.kind,s.size,t.size,plan.patches.len());
+        if resize {println!("Resize plan: expansion deferred until clone is booted in isolation; no partition resize in this operation.");}
         println!("Confirmation token: {token}");
         if dry_run {println!("DRY RUN: no destination write handle opened or disk state changed");return Ok(());}
         ensure!((offline ^ online) && confirm==Some(token.as_str()),"requires exactly one of --offline/--online and exact --confirm token from matching dry-run");
         ensure!(info(sn)?==s && info(tn)?==t,"disk identity/state changed before opening target");
         if online {
-            return hot_clone(src,&s,&t,&plan,hot.context("missing online plan")?,overwrite,prepare);
+            return hot_clone(src,&s,&t,&plan,hot.context("missing online plan")?,overwrite,prepare,smart,resize);
         }
         let mut dst=target_open(&s,&t,overwrite,prepare)?;
         eprintln!("WARNING: destructive write to confirmed disk {tn}; keep original disconnected when booting clone");
