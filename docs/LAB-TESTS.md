@@ -45,3 +45,16 @@ Use exact token from matching dry run, not a literal placeholder. Destination sh
 
 ## Evidence template
 Commit / version / CI run / OS and hypervisor / source and target sizes and IDs (redact externally) / commands / capture or restore result / VSS cleanup / partition layout / readback / boot / representative hashes / limitations. Distinguish observed results from proposed tests. Never mark a test passed based only on implementation or CI.
+
+## Operator report: DDR v3 recovery and boot — 2026-12-08
+
+The operator confirmed successful execution of this sequence in the XCP-ng Windows lab (command transcript supplied in chat, not raw output):
+```powershell
+.\diskdump.exe dump disk0 E:\windows-full-v040.ddr --online --smart --level 3 --threads 8
+.\diskdump.exe verify E:\windows-full-v040.ddr --threads 8
+.\diskdump.exe restore E:\windows-full-v040.ddr disk3 --overwrite --prepare-target --dry-run
+.\diskdump.exe restore E:\windows-full-v040.ddr disk3 --overwrite --prepare-target --confirm TOKEN
+```
+TOKEN is the placeholder in the reported sequence; its actual value was not supplied. The operator reports that the restored disk was attached to another VM and booted successfully. This is archive-based recovery, not a direct clone. Record as operator-reported success, not independently inspected logs or agent-executed validation.
+
+The operator described these as tests inherited from the earlier ChatGPT session. Exact binary SHA256/commit is unconfirmed; do not attribute this result to corrected commit 7a0eead. Pending: inventory, disk sizes/IDs, capture/cleanup/readback logs, confirmation that the original disk was absent from the boot VM and whether it was absent during restore, representative file hashes and filesystem checks. The report does not close the audit safety findings or validate smaller targets. No new destructive operation is authorized by this report.
