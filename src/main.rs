@@ -4,6 +4,7 @@ mod smart;
 mod engine;
 mod sparse;
 mod clone;
+mod disk_image;
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, Subcommand};
 use std::{fs::{File, OpenOptions}, io::{Read, Write, BufReader, BufWriter, Seek, SeekFrom}, path::{Path, PathBuf}};
@@ -24,7 +25,7 @@ enum Command {
     Read { image: PathBuf, offset: u64, length: u64, destination: PathBuf, #[arg(long)] fast:bool },
     Verify { image: PathBuf, #[arg(long,default_value_t=0)] threads:usize },
     Info { image: PathBuf },
-    Restore { image: PathBuf, destination: PathBuf, #[arg(long)] sparse:bool, #[arg(long,default_value_t=0)] threads:usize },
+    Restore { image: PathBuf, destination: PathBuf, #[arg(long)] sparse:bool, #[arg(long,default_value_t=0)] threads:usize, #[arg(long)] dry_run:bool, #[arg(long)] overwrite:bool, #[arg(long)] prepare_target:bool, #[arg(long)] confirm:Option<String> },
 }
 fn input(p: &Path) -> Result<File> {
     ensure!(std::fs::symlink_metadata(p)?.file_type().is_file(), "regular files only");
@@ -119,10 +120,13 @@ fn scan_with(r:&mut (impl Read+Send),mut out:Option<&mut dyn Write>,engine:&engi
 }
 fn verify_file(image:&Path,threads:usize)->Result<()>{
     let f=input(image)?;let stored=f.metadata()?.len();
-    let mut reader=BufReader::new(f);let v2=is_v2(&mut reader)?;let engine=engine::Engine::new(3,threads)?;
+    let mut reader=BufReader::new(f);let engine=engine::Engine::new(3,threads)?;
+    if disk_image::is_disk(&mut reader)?{let mut img=disk_image::DiskImage::open(reader,&engine)?;let size=img.size;let sector=img.sector;clone::layout(&mut img,size,size,sector)?;println!("DDR v3 whole disk; logical bytes: {size}; archive bytes: {stored}; verified");return Ok(());}
+    let v2=is_v2(&mut reader)?;
     let size=if v2{smart::scan_with(&mut reader,None,None,&engine)?}else{scan_with(&mut reader,None,&engine)?};
     println!("DDR v{} experimental; logical bytes: {size}; archive bytes: {stored}; verified",if v2{2}else{1});Ok(())
 }
+fn disk_arg(p:&Path)->Option<&str>{let s=p.to_str()?;let d=s.strip_prefix("disk")?;if !d.is_empty() && d.bytes().all(|b|b.is_ascii_digit()){Some(s)}else{None}}
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Command::List => list_disks(),
@@ -132,12 +136,16 @@ fn main() -> Result<()> {
         Command::Plan{disk,size} => analysis::plan(&disk,size.as_deref()),
         Command::Inspect{volume} => inspect_volume(&volume),
         Command::Read{image,offset,length,destination,fast} => read_range(&image,offset,length,&destination,fast),
-        Command::Dump{source,image,offline,online,smart,level,threads}=>{ensure!(online==smart && !(offline && online),"online and smart must be used together; conflicts with offline"); let start=std::time::Instant::now(); let engine=engine::Engine::new(level,threads)?; println!("ZSTD level {}; compression workers {}",engine.level,engine.threads); let result=if online {smart::dump_online(&source,&image,&engine)} else {dump(&source,&image,offline,&engine)}; eprintln!("Total elapsed: {} ({})",engine::duration(start.elapsed()),if result.is_ok(){"PASS"}else{"FAIL"}); result.context("dump failed; incomplete output may remain")},
+        Command::Dump{source,image,offline,online,smart,level,threads}=>{ensure!(online==smart && !(offline && online),"online and smart must be used together; conflicts with offline"); let start=std::time::Instant::now(); let engine=engine::Engine::new(level,threads)?; println!("ZSTD level {}; compression workers {}",engine.level,engine.threads); let result=if online && disk_arg(&source).is_some(){clone::backup(disk_arg(&source).unwrap(),&image,&engine)}else if online {smart::dump_online(&source,&image,&engine)} else {dump(&source,&image,offline,&engine)}; eprintln!("Total elapsed: {} ({})",engine::duration(start.elapsed()),if result.is_ok(){"PASS"}else{"FAIL"}); result.context("dump failed; incomplete output may remain")},
         Command::Verify{image,threads}=>verify_file(&image,threads),
         Command::Info{image}=>verify_file(&image,0),
-        Command::Restore{image,destination,sparse,threads}=>{
+        Command::Restore{image,destination,sparse,threads,dry_run,overwrite,prepare_target,confirm}=>{
+            if let Some(target)=disk_arg(&destination){ensure!(!sparse,"sparse is file-only");return clone::restore(&image,target,dry_run,overwrite,prepare_target,confirm.as_deref(),&engine::Engine::new(3,threads)?);}
+            ensure!(!dry_run && !overwrite && !prepare_target && confirm.is_none(),"disk restore options require diskN destination");
             let mut reader=BufReader::new(input(&image)?);
-            let v2=is_v2(&mut reader)?;let engine=engine::Engine::new(3,threads)?;
+            let engine=engine::Engine::new(3,threads)?;
+            if disk_image::is_disk(&mut reader)?{let mut img=disk_image::DiskImage::open(reader,&engine)?;let size=img.size;let sector=img.sector;clone::layout(&mut img,size,size,sector)?;img.seek(SeekFrom::Start(0))?;let mut w=sparse::Output::new(output(&destination)?,sparse)?;std::io::copy(&mut img,&mut w)?;w.finish(size)?;println!("Restored {size} whole-disk logical bytes");return Ok(());}
+            let v2=is_v2(&mut reader)?;
             // Validate before opening destination, then validate again during extraction.
             if v2 {smart::scan_with(&mut reader,None,None,&engine)?;}else{scan_with(&mut reader,None,&engine)?;}
             reader.seek(SeekFrom::Start(0))?;
@@ -210,6 +218,7 @@ fn source_file(p: &Path, offline: bool) -> Result<(File,u64,bool)> {
 // Verify the complete archive before extracting a range; use the same open handle.
 fn read_range(image:&Path,offset:u64,length:u64,destination:&Path,fast:bool)->Result<()> {
     let mut f=BufReader::new(input(image)?);
+    if disk_image::is_disk(&mut f)?{ensure!(!fast,"DDR v3 requires full verification");let mut img=disk_image::DiskImage::open(f,&engine::Engine::new(3,0)?)?;ensure!(offset.checked_add(length).is_some_and(|end|end<=img.size),"range outside image");img.seek(SeekFrom::Start(offset))?;let mut w=BufWriter::new(output(destination)?);ensure!(std::io::copy(&mut img.take(length),&mut w)?==length,"short archive read");w.flush()?;w.get_ref().sync_all()?;return Ok(());}
     if fast {ensure!(is_v2(&mut f)?,"fast indexed read requires DDR v2"); eprintln!("WARNING: indexed read checks selected block hashes only; run verify for full integrity.");let mut w=BufWriter::new(output(destination)?);smart::indexed_read(&mut f,offset,length,&mut w)?;w.flush()?;w.get_ref().sync_all()?;return Ok(());}
     if is_v2(&mut f)? {let size=smart::scan(&mut f,None,None)?; let end=offset.checked_add(length).context("range overflow")?; ensure!(end<=size,"range outside image"); f.seek(SeekFrom::Start(0))?; let mut w=BufWriter::new(output(destination)?); smart::scan(&mut f,Some(&mut w),Some((offset,end)))?; w.flush()?; w.get_ref().sync_all()?; return Ok(());}
     let size=scan(&mut f,None)?;
