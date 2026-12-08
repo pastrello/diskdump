@@ -1,4 +1,4 @@
-# DiskDump 0.3.9 (experimental)
+# DiskDump 0.4.0 (experimental)
 Portable Rust disk imaging tool. Not for production. Regular-file dump/restore on Windows and Linux; physical capture restricted to offline, already read-only whole disks. No physical writes, no live system capture, no automatic disk state changes. Windows additionally rejects boot/system disks and checks disk identity and size before and after opening. Do not change production disk flags. A privileged concurrent change remains outside the consistency guarantee.
  
 ```
@@ -38,3 +38,6 @@ Use a separate helper Windows VM, attach a disposable source copy of the powered
 
 ## 0.3.9 smart clone
 Add `--smart` to online clone to reuse the snapshot NTFS allocation map and selective reader. Free clusters are written as zeros, with essential edge regions retained; destination is still fully written and read back. Raw clone stages overlap through bounded queues. `--resize` requests a larger-disk expansion plan only: actual NTFS expansion is deferred until the cloned system is booted alone, because bringing duplicate GPT IDs online with the original is unsafe. No smaller-disk support yet. Existing target confirmation token binds smart and resize flags. Lab validation required.
+
+## 0.4.0 whole-disk archive and recovery
+`diskdump dump disk0 E:\\system.ddr --online --smart` creates DDR v3 for the supported running GPT/EFI/MSR/NTFS system layout. The backup destination must be a different local disk. DDR v3: magic DDR00003, little-endian u64 logical disk size and sector size (512), sequential 4 MiB records (u32 compressed size, 32-byte BLAKE3 plaintext digest, ZSTD bytes or zero record), final BLAKE3 of header and reconstructed bytes. No persistent index yet; full verification builds a bounded in-memory index. `verify`/`info` validate archive and layout; `restore image.ddr disk3 --overwrite --prepare-target --dry-run` verifies entire archive and prints identity/digest-bound token. Repeat without dry-run and with `--confirm TOKEN` only on a disposable target. Backup cannot reside on target. Same/larger disks only, no automatic partition expansion, no shrink. Target remains offline; original must be disconnected before boot. DDR v1/v2 are not accepted for physical recovery; file restoration stays supported. ClientAccessible VSS without writer coordination and separately sampled EFI are not application-atomic. Failed backup may leave a file; do not trust unless capture completed successfully. Windows lab boot and CI pending.
