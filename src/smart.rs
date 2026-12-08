@@ -5,7 +5,7 @@ const MAX_MAP:u64=256*1024*1024;
 const BLOCK:u64=4*1024*1024;
 pub struct Header {pub size:u64,pub cluster:u64,pub count:u64,pub map:Vec<u8>}
 impl Header {
-    fn validate(&self)->Result<()> {
+    pub(crate) fn validate(&self)->Result<()> {
         ensure!(self.cluster.is_power_of_two() && (512..=65536).contains(&self.cluster),"unsupported cluster size");
         let covered=self.count.checked_mul(self.cluster).context("cluster coverage overflow")?;
         ensure!(self.count>0 && covered<=self.size && self.size-covered<=self.cluster*2,"invalid volume geometry");
@@ -32,12 +32,12 @@ impl Header {
         pos<1048576 || self.size.saturating_sub(pos)<=1048576 || lcn>=self.count || (self.map[(lcn/8) as usize] & (1<<(lcn%8)))!=0
     }
 }
-fn block_data(r:&mut (impl Read+Seek),h:&Header,pos:u64,n:usize)->Result<(Vec<u8>,u64)> {
+pub(crate) fn block_data(r:&mut (impl Read+Seek),h:&Header,pos:u64,n:usize)->Result<(Vec<u8>,u64)> {
     let mut data=vec![0;n];let mut i=0;let mut read=0;
     while i<n {
         let lcn=(pos+i as u64)/h.cluster;
         let needed=h.needed(lcn);
-        let mut end=(i+h.cluster as usize).min(n);
+        let mut end=(i+(h.cluster-(pos+i as u64)%h.cluster) as usize).min(n);
         while end<n && h.needed((pos+end as u64)/h.cluster)==needed {end=(end+h.cluster as usize).min(n);}
         if needed {let offset=pos+i as u64; r.seek(SeekFrom::Start(offset)).with_context(||format!("seek source offset {offset}"))?;r.read_exact(&mut data[i..end]).with_context(||format!("read source offset {offset}, length {}",end-i))?;read+=(end-i) as u64;}
         i=end;
