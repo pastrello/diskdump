@@ -58,3 +58,16 @@ The operator confirmed successful execution of this sequence in the XCP-ng Windo
 TOKEN is the placeholder in the reported sequence; its actual value was not supplied. The operator reports that the restored disk was attached to another VM and booted successfully. This is archive-based recovery, not a direct clone. Record as operator-reported success, not independently inspected logs or agent-executed validation.
 
 The operator described these as tests inherited from the earlier ChatGPT session. Exact binary SHA256/commit is unconfirmed; do not attribute this result to corrected commit 7a0eead. Pending: inventory, disk sizes/IDs, capture/cleanup/readback logs, confirmation that the original disk was absent from the boot VM and whether it was absent during restore, representative file hashes and filesystem checks. The report does not close the audit safety findings or validate smaller targets. No new destructive operation is authorized by this report.
+
+## Inventory and isolation clarification — 2026-12-08
+
+Operator confirmed the boot VM had only the restored disk, without the original, and that the tested executable was the earlier 0.4.0 build (not the corrected branch package). The destination was removed before the supplied inventory; its absence is expected and its former number disk3 must not be reused as a current identity.
+
+Reviewed local target/inventory.txt, collected 2026-12-08 14:15:33 UTC. Raw machine/volume identifiers remain outside Git. Inventory binary SHA256: d9f5aef7c41706f77eef556775093c4adaa1ea256364fa8b8f41c71d2305b051. Exact source commit remains unknown.
+
+- Xen HVM guest; disk0 is the running GPT system disk, 80 GiB, logical/physical sectors 512/512. Three partitions: 100 MiB EFI FAT32, 16 MiB MSR, NTFS C: (85,774,565,376 partition bytes).
+- E: is NTFS on disk1, a separate 100 GiB disk; approximately 53.77 GiB free at inventory time. F: is NTFS on disk2, another 100 GiB disk. Neither is identified or authorized as a future restore target.
+- C: has approximately 4.77 GiB free at inventory time. Pagefile and configured dump/minidump paths are on C:; no dedicated dump path was reported. This is post-test state, not proof of capture-time conditions.
+- Listed VSS writers report stable/no errors. No shadow-storage association was returned. `vssadmin list shadowstorage` exited 1 with the localized message that no matching items were found; DiskDump propagated it and the inventory script stopped at `vss check`. Thus disk/partition/volume inventory is useful, but the inventory command did not complete successfully. This alone does not show a backup failure, establish snapshot cleanup or prove a provider malfunction. Review diagnostic handling of empty shadow-storage results without weakening capture error handling.
+
+Evidence now supports operator-reported DDR restore and isolated boot using the earlier executable. Remaining: capture/cleanup/readback logs, original-disk absence during the restore phase (distinct from boot), restored disk capacity/identity, representative file/filesystem checks, and laboratory validation of the corrected branch. Boot success does not close known failure-path safety defects.
