@@ -22,3 +22,11 @@ Potential defect: complete archive could remain with valid digest if post-captur
 1. Review safety/format correctness, run regression tests; prove full DDR v3 capture/verify/restore/boot in disposable XCP-ng VM with original unavailable during recovery.
 2. Reusable safe destination-only expansion and filesystem-aware shrink for both clone and DDR restore. User prioritizes 500 GB/1 TB lightly used physical PC -> smaller virtual disk, e.g. 500 GB/90 GB -> 120 GB and 1 TB/100 GB -> 150 GB when feasible. Do not conflate physical storage consumption with smaller logical disk geometry.
 3. Validate XCP-ng and Proxmox boot, then virtual exports VHDX/QCOW2/VMDK; read-only mount; recovery media/GUI later. Preserve old recommendations in ROADMAP.md.
+
+## Recovery audit branch — 2026-12-08
+
+Branch `fix/ddr-v3-recovery-validation`, based on be8ebb1; version remains 0.4.0, no release/tag/main merge. See docs/RECOVERY-AUDIT.md for findings and limits. Fixed final DDR v3 digest being written before post-capture EFI/GPT checks and VSS cleanup; fixed smart last-MiB preservation across a partial cluster. Added synthetic archive-to-disk reconstruction for same/larger targets and malformed/incomplete archive tests. Added Cargo.lock and locked CI commands.
+
+Local Windows: baseline 17/17 tests; updated 20/20; release build passed. Clippy completed with existing-style warnings; rustfmt reports repository-wide formatting debt. Current branch CI pending at time of this entry. No Linux local run, VM session, VSS capture, physical restore or boot was performed. End-to-end recovery remains unproven. scripts/lab-inventory.ps1 and the expanded lab protocol prepare read-only evidence collection; exact disposable VM/access/backup path still required.
+
+Safety audit remains open for handle-bound persistent identity and archive volume ownership, path aliases/reparse races, and comprehensive crashdump/pagefile/VSS dependency rejection. Do not interpret test success as closing these items. Smaller-disk migration remains deferred until DDR recovery acceptance; use a disposable filesystem transformation stage shared by clone and restore.

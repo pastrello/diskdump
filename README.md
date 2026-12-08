@@ -1,6 +1,8 @@
 # DiskDump 0.4.0 (experimental)
 Portable Rust disk imaging, cloning and recovery tool. Experimental; not for production. Regular-file backup/restore on Windows and Linux; Windows lab-only offline and VSS online clone, whole-disk DDR v3 backup/restore for the restricted GPT system layout described below. Physical writes require explicit confirmation and a disposable offline target. Do not change production disk flags. A privileged concurrent change remains outside the consistency guarantee.
 
+**Recovery audit branch:** DDR v3 finalization now waits for post-capture EFI/GPT checks and VSS cleanup; failed captures before that point lack the required digest. Smart reads preserve every cluster intersecting the last MiB. See [audit findings and unresolved safety gaps](docs/RECOVERY-AUDIT.md) and [lab protocol](docs/LAB-TESTS.md). Synthetic recovery passed on Windows; independent Windows boot from DDR remains pending. The executable version stays 0.4.0: identify test binaries by commit and SHA256.
+
 **Developer/Codex handoff:** [AGENTS.md](AGENTS.md), [PROJECT-STATE.md](PROJECT-STATE.md), [ROADMAP.md](ROADMAP.md), [lab validation](docs/LAB-TESTS.md). Baseline 0.4.0 CI passed Windows 17/17 and Linux 15/15; end-to-end DDR v3 recovery and boot pending. Historical sections below describe earlier versions.
  
 ```

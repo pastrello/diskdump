@@ -29,7 +29,7 @@ impl Header {
     fn needed(&self,lcn:u64)->bool {
         // Preserve first and last MiB, as well as trailing non-cluster sectors.
         let pos=lcn*self.cluster;
-        pos<1048576 || self.size.saturating_sub(pos)<=1048576 || lcn>=self.count || (self.map[(lcn/8) as usize] & (1<<(lcn%8)))!=0
+        pos<1048576 || pos.saturating_add(self.cluster)>self.size.saturating_sub(1048576) || lcn>=self.count || (self.map[(lcn/8) as usize] & (1<<(lcn%8)))!=0
     }
 }
 pub(crate) fn block_data(r:&mut (impl Read+Seek),h:&Header,pos:u64,n:usize)->Result<(Vec<u8>,u64)> {
@@ -280,6 +280,7 @@ mod tail_tests {
         let mut image=Vec::new();write_image(&mut source,&mut image,&h).unwrap();
         let mut out=Vec::new();scan(&mut Cursor::new(image),Some(&mut out),None).unwrap();
         assert_eq!(out.len(),h.size as usize);assert_eq!(&out[out.len()-512..],&[42;512]);
+        assert!(out[out.len()-1048576..].iter().all(|&b|b==42));
     }
 }
 

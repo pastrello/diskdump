@@ -240,7 +240,8 @@ mod win {
         let mut expected=(*t).clone();
         if !t.offline {
             ensure!(prepare,"target must be offline");
-            // Refuse pagefile, crash dump, boot/system, or unknown mounted-volume ownership.
+            // Limited boot/system and drive-letter pagefile checks. Crash dump,
+            // mounted-folder and VSS dependencies remain audit blockers; see docs.
             let n=t.number;
             let id=t.id.replace('\'',"''");
             crate::ps(&format!("$ErrorActionPreference='Stop'; $d=Get-Disk -Number {n}; if($d.UniqueId.Trim() -cne '{id}' -or $d.IsBoot -or $d.IsSystem -or $d.IsReadOnly -or $d.Size -ne {}) {{ throw 'Target identity/state changed' }}; $p=@(Get-Partition -DiskNumber {n} -ErrorAction Stop); foreach($x in $p) {{ if($x.IsBoot -or $x.IsSystem -or $x.IsActive -or $x.IsShadowCopy) {{ throw 'Protected target partition' }}; $v=Get-Volume -Partition $x -ErrorAction SilentlyContinue; if($v -and $v.HealthStatus -ne 'Healthy') {{ throw 'Unhealthy target volume' }} }}; $pf=@(Get-CimInstance Win32_PageFileUsage -ErrorAction Stop); foreach($x in $p) {{ if($x.DriveLetter -and @($pf | Where-Object {{ $_.Name.StartsWith(([string]$x.DriveLetter+':'),[System.StringComparison]::OrdinalIgnoreCase) }}).Count -gt 0) {{ throw 'Target contains pagefile' }} }}; $d | Set-Disk -IsOffline $true -ErrorAction Stop",t.size))?;
@@ -281,11 +282,16 @@ mod win {
         let mut src=open(n,false)?;check_handle(&src,&s)?;
         layout(&mut src,s.size,s.size,s.sector)?;let spec=hot_spec(&mut src,&s)?;
         ensure!(info(n)?==s,"source changed");
+        let mut w=std::io::BufWriter::new(crate::output(&dest)?);
+        let mut digest=None;
         with_composite(src,&s,spec,true,|composite|{
-            let mut w=std::io::BufWriter::new(crate::output(&dest)?);
-            crate::disk_image::write(composite,&mut w,s.size,s.sector,engine)?;
+            digest=Some(crate::disk_image::write_pending(composite,&mut w,s.size,s.sector,engine)?);
             w.flush()?;w.get_ref().sync_all()?;Ok(())
         })?;
+        // with_composite includes the post-capture EFI/GPT check and VSS cleanup.
+        // Until both succeed the file has no final digest and is not restorable.
+        w.write_all(digest.context("missing capture digest")?.as_bytes())?;
+        w.flush()?;w.get_ref().sync_all()?;drop(w);
         let mut image=crate::disk_image::DiskImage::open(std::io::BufReader::new(crate::input(&dest)?),engine)?;
         layout(&mut image,s.size,s.size,s.sector)?;
         println!("Whole-disk DDR v3 verified: {}",dest.display());Ok(())
@@ -379,6 +385,20 @@ mod tests{
             transfer(&mut src,&mut dst,size,target,512,&plan).unwrap();
             assert_eq!(&dst.get_ref()[34*512..35*512],&[42;512]);
             if target==size{assert_eq!(dst.into_inner(),bytes);}
+        }
+    }
+    #[test]fn ddr_recovery_without_original_same_and_larger(){
+        let bytes=gpt();let size=bytes.len() as u64;
+        let engine=crate::engine::Engine::new(3,2).unwrap();let mut archive=Vec::new();
+        crate::disk_image::write(&mut Cursor::new(&bytes),&mut archive,size,512,&engine).unwrap();
+        for target in [size,size*2]{
+            let mut image=crate::disk_image::DiskImage::open(Cursor::new(&archive),&engine).unwrap();
+            let plan=layout(&mut image,size,target,512).unwrap();
+            let mut dst=Cursor::new(vec![0xa5;target as usize]);
+            transfer(&mut image,&mut dst,size,target,512,&plan).unwrap();
+            assert_eq!(&dst.get_ref()[34*512..35*512],&[42;512]);
+            if target==size{assert_eq!(dst.get_ref(),&bytes);}
+            else{assert!(dst.get_ref()[size as usize..target as usize-1024].iter().all(|&b|b==0));}
         }
     }
     #[test]fn bad_crc_and_smaller(){let mut b=gpt();let n=b.len() as u64;b[512+16]^=1;assert!(layout(&mut Cursor::new(&b),n,n,512).is_err());assert!(layout(&mut Cursor::new(&b),n,n-512,512).is_err());}
