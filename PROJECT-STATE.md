@@ -1,0 +1,24 @@
+# DiskDump — project state / Codex handoff
+
+Updated 2026-12-08. Baseline: main, Cargo.toml 0.4.0; code fix commit 1e3fce0f784d202cebda3deed58db2c34539834d.
+CI: https://github.com/pastrello/diskdump/actions/runs/47979745603 — success. Windows 17/17 tests, Linux 15/15 tests; release builds completed and artifacts uploaded. Windows artifact ID 16132635148; Linux 16131973448. No claim of real Windows disk tests from CI.
+
+## Evidence
+- 0.3.4 user lab: XCP-ng Windows NTFS smart volume VSS dump; 85,774,565,376 logical bytes, 74,917,490,688 source bytes read; archive verification and exact-ID snapshot removal passed.
+- 0.3.6 user generated RAW .img from volume archive; Windows Explorer Mount failed. RAW NTFS volume is not ISO/VHD/VHDX; failure does not demonstrate corruption. Independent file comparison/filesystem validation pending.
+- 0.3.8 user reports successful hot clone and boot in independent VM. Original partition ~70 GB and target disk ~100 GB; clone kept original partition size as intended. No independent filesystem/application validation or detailed logs provided.
+- 0.3.9 smart clone/pipeline implemented, no user lab validation recorded.
+- 0.4.0 DDR v3 whole-disk hot backup and disk restore implemented; CI passed after Windows signature fix. End-to-end DDR v3 restore and boot not yet demonstrated.
+
+## Architecture
+src/main.rs CLI and legacy v1 codec; src/analysis.rs NTFS bitmap and capacity planning; src/vss.rs ClientAccessible VSS snapshot and exact-ID cleanup; src/smart.rs DDR v2 and selective NTFS reader; src/engine.rs bounded pipeline, Rayon ZSTD/hash, progress; src/sparse.rs sparse RAW output; src/clone.rs validated GPT/MBR layout, composite EFI/GPT/NTFS snapshot source, target gates and shared transfer/readback; src/disk_image.rs DDR v3 archive and seekable verified reader.
+DDR v1 untyped raw stream; v2 volume NTFS map/persistent index; v3 whole disk distinct magic DDR00003, little endian size and sector u64, 4 MiB records with u32 compressed len + BLAKE3 plaintext hash + ZSTD bytes (zero record allowed), global digest, transient index. V3 supports direct seek/restore without full RAW staging. Read legacy images, do not treat them as full-system backups.
+
+## Current supported scope and limitations
+Experimental Windows lab only for destructive disk operations. Online GPT exactly EFI FAT32/MSR/unencrypted single NTFS system partition, 512-byte logical sectors. Recognized virtual target models, equal/larger targets; no recovery partition or multi-volume boot support yet. VSS ClientAccessible without writers, EFI sampled separately, no application-atomic guarantee. Target stays offline. Smart read skips free clusters but full target is written/read back. --resize plans expansion only. Physical PC migration, real shrink, broader layouts, safe automatic expansion, Linux physical restore, GUI and mount pending.
+Potential defect: complete archive could remain with valid digest if post-capture consistency/cleanup fails; fix publish-after-success before production consideration. Review target protection, identity/aliasing, path-to-volume mapping, and race windows. These are audit items, not proof of exploit/failure.
+
+## Next sequence
+1. Review safety/format correctness, run regression tests; prove full DDR v3 capture/verify/restore/boot in disposable XCP-ng VM with original unavailable during recovery.
+2. Reusable safe destination-only expansion and filesystem-aware shrink for both clone and DDR restore. User prioritizes 500 GB/1 TB lightly used physical PC -> smaller virtual disk, e.g. 500 GB/90 GB -> 120 GB and 1 TB/100 GB -> 150 GB when feasible. Do not conflate physical storage consumption with smaller logical disk geometry.
+3. Validate XCP-ng and Proxmox boot, then virtual exports VHDX/QCOW2/VMDK; read-only mount; recovery media/GUI later. Preserve old recommendations in ROADMAP.md.
