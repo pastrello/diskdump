@@ -1,0 +1,86 @@
+use anyhow::{ensure,Context,Result};
+use std::io::{Read,Write,Seek,SeekFrom};
+pub const MAGIC:&[u8;8]=b"DDR00003";
+const BLOCK:u64=4*1024*1024;
+pub fn write(r:&mut (impl Read+Send),w:&mut impl Write,size:u64,sector:u64,engine:&crate::engine::Engine)->Result<()>{
+    ensure!(sector==512 && size%sector==0 && size.div_ceil(BLOCK)<=4_000_000,"unsupported disk geometry");
+    let mut header=MAGIC.to_vec();header.extend(size.to_le_bytes());header.extend(sector.to_le_bytes());
+    w.write_all(&header)?;
+    let mut hash=blake3::Hasher::new();hash.update(&header);
+    let mut remaining=size;let mut done=0;let mut progress=crate::engine::Progress::new("Disk backup",size);
+    crate::engine::pipeline(||{
+        if remaining==0{return Ok(None);}
+        let mut batch=Vec::new();for _ in 0..engine.threads{if remaining==0{break;}let n=remaining.min(BLOCK) as usize;let mut b=vec![0;n];r.read_exact(&mut b)?;remaining-=n as u64;batch.push(b);}
+        Ok(Some(batch))
+    },|batch|engine.compress(batch),|batch|{
+        for (data,digest,payload) in batch{
+            w.write_all(&(payload.len() as u32).to_le_bytes())?;w.write_all(digest.as_bytes())?;w.write_all(&payload)?;
+            hash.update(&data);done+=data.len() as u64;progress.update(done,"whole disk");
+        }Ok(())
+    })?;
+    ensure!(done==size,"incomplete capture");w.write_all(hash.finalize().as_bytes())?;w.flush()?;progress.finish();Ok(())
+}
+// Construction verifies the entire archive, records validated block offsets, and
+// retains the same handle. Every subsequent block access checks its original digest.
+pub struct DiskImage<R>{r:R,pub size:u64,pub sector:u64,pub digest:blake3::Hash,index:Vec<(u64,[u8;32])>,pos:u64,cache:Vec<u8>,cached:u64}
+impl<R:Read+Seek+Send> DiskImage<R>{
+    pub fn open(mut r:R,engine:&crate::engine::Engine)->Result<Self>{
+        let mut header=[0;24];r.read_exact(&mut header)?;ensure!(&header[..8]==MAGIC,"whole-disk DDR v3 required (legacy volume backups cannot boot)");
+        let size=u64::from_le_bytes(header[8..16].try_into()?);let sector=u64::from_le_bytes(header[16..24].try_into()?);
+        ensure!(sector==512 && size>=sector*128 && size%sector==0 && size.div_ceil(BLOCK)<=4_000_000,"invalid disk geometry");
+        let mut hash=blake3::Hasher::new();hash.update(&header);let mut index=Vec::new();let mut next=0;let mut done=0;
+        let mut progress=crate::engine::Progress::new("Verify disk archive",size);
+        crate::engine::pipeline(||{
+            if next==size{return Ok(None);}
+            let mut records=Vec::new();let mut offsets=Vec::new();
+            for _ in 0..engine.threads{if next==size{break;}let n=(size-next).min(BLOCK) as usize;let off=r.stream_position()?;let rec=crate::engine::read_record(&mut r,n)?;offsets.push((off,rec.1));records.push(rec);next+=n as u64;}
+            Ok(Some((records,offsets)))
+        },|(records,offsets)|Ok((engine.decode(records)?,offsets)),|(blocks,offsets)|{
+            index.extend(offsets);for data in blocks{hash.update(&data);done+=data.len() as u64;progress.update(done,"block integrity");}Ok(())
+        })?;
+        let digest=hash.finalize();let mut stored=[0;32];r.read_exact(&mut stored)?;
+        ensure!(done==size && digest.as_bytes()==&stored && r.read(&mut [0;1])?==0,"archive digest or length mismatch");
+        progress.finish();
+        Ok(Self{r,size,sector,digest,index,pos:0,cache:Vec::new(),cached:u64::MAX})
+    }
+    fn load(&mut self,block:u64)->Result<()>{
+        if block==self.cached{return Ok(());}
+        let (off,digest)=*self.index.get(block as usize).context("block outside archive")?;
+        self.r.seek(SeekFrom::Start(off))?;
+        let n=(self.size-block*BLOCK).min(BLOCK) as usize;
+        let (_,stored,payload)=crate::engine::read_record(&mut self.r,n)?;
+        ensure!(stored==digest,"archive changed after verification");
+        let data=if payload.is_empty(){vec![0;n]}else{zstd::bulk::decompress(&payload,n)?};
+        ensure!(data.len()==n && blake3::hash(&data).as_bytes()==&digest,"archive block integrity failure");
+        self.cache=data;self.cached=block;Ok(())
+    }
+}
+impl<R:Read+Seek+Send> Read for DiskImage<R>{
+    fn read(&mut self,b:&mut [u8])->std::io::Result<usize>{
+        if self.pos==self.size || b.is_empty(){return Ok(0);}
+        let block=self.pos/BLOCK;self.load(block).map_err(std::io::Error::other)?;
+        let start=(self.pos%BLOCK) as usize;let n=b.len().min(self.cache.len()-start);
+        b[..n].copy_from_slice(&self.cache[start..start+n]);self.pos+=n as u64;Ok(n)
+    }
+}
+impl<R> Seek for DiskImage<R>{
+    fn seek(&mut self,p:SeekFrom)->std::io::Result<u64>{
+        let n=match p{SeekFrom::Start(v)=>v as i128,SeekFrom::Current(v)=>self.pos as i128+v as i128,SeekFrom::End(v)=>self.size as i128+v as i128};
+        if n<0 || n>self.size as i128{return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"disk archive seek out of range"));}
+        self.pos=n as u64;Ok(self.pos)
+    }
+}
+pub fn is_disk(r:&mut (impl Read+Seek))->Result<bool>{let mut b=[0;8];r.read_exact(&mut b)?;r.seek(SeekFrom::Start(0))?;Ok(&b==MAGIC)}
+#[cfg(test)]
+mod tests{
+    use super::*;use std::io::Cursor;
+    #[test]fn roundtrip_and_corruption(){
+        let mut original=vec![0;5*1024*1024];original[4194300..4194310].fill(7);
+        let engine=crate::engine::Engine::new(3,2).unwrap();let mut archive=Vec::new();
+        write(&mut Cursor::new(&original),&mut archive,original.len() as u64,512,&engine).unwrap();
+        let mut image=DiskImage::open(Cursor::new(&archive),&engine).unwrap();
+        image.seek(SeekFrom::Start(4194298)).unwrap();let mut b=[0;16];image.read_exact(&mut b).unwrap();assert_eq!(&b,&original[4194298..4194314]);
+        image.seek(SeekFrom::Start(0)).unwrap();let mut restored=Vec::new();image.read_to_end(&mut restored).unwrap();assert_eq!(restored,original);
+        let n=archive.len();archive[n-1]^=1;assert!(DiskImage::open(Cursor::new(&archive),&engine).is_err());
+    }
+}
