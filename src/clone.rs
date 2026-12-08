@@ -314,7 +314,7 @@ mod win {
         transfer(&mut img,&mut dst,size,t.size,sector,&plan)?;
         println!("Restore PASS; target offline; boot validation required");Ok(())
     }
-    pub(super) fn run(source:&str,target:&str,dry_run:bool,offline:bool,confirm:Option<&str>,online:bool,overwrite:bool,prepare:bool)->Result<()>{
+    pub(super) fn run(source:&str,target:&str,dry_run:bool,offline:bool,confirm:Option<&str>,online:bool,overwrite:bool,prepare:bool,smart:bool,resize:bool)->Result<()>{
         let sn=crate::disk_number(source)?;let tn=crate::disk_number(target)?;ensure!(sn!=tn,"source equals target");
         let s=info(sn)?;let t=info(tn)?;
         println!("Source: {s:#?}\nTarget: {t:#?}");
