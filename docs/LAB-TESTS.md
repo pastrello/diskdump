@@ -83,3 +83,9 @@ The subsequent consolidation build adds serial/volume-handle/dependency guards a
 Operator explicitly confirmed F:\windows-full-v040-fixed.ddr was created with the corrected executable and restored, then booted with only the restored disk. This resolves the earlier second-run archive/isolation ambiguity. Capture/readback logs and representative filesystem/file checks still have not been supplied. The corrected recovery report concerns 7a0eead, not the new native safety build 0914413.
 
 Safety build 0914413 passed CI https://github.com/pastrello/diskdump/actions/runs/48200301103 on Windows/Linux, with release builds/artifacts. New native queries still need provider validation via read-only inventory/dry-run. Local package target/diskdump-0.4.0-0914413-windows-lab.zip; executable SHA256 157e25023769ba687318d1d1f908ee28a2125de1562f5c97ff915ca9ce633d30.
+
+## Safety-build inventory completed — 2026-12-08 local time
+
+Reviewed operator-supplied inventory collected at 2026-12-09 02:14:15 UTC (2026-12-08 23:14:15 America/Sao_Paulo). Executable SHA256 matches safety build 0914413: 157e25023769ba687318d1d1f908ee28a2125de1562f5c97ff915ca9ce633d30. Script reached its normal completion messages. VSS writers listed stable/no errors; shadowstorage returned a successful empty CIM query. This validates the empty-shadowstorage diagnostic fix in the lab, not snapshot capture or native clone/restore gates.
+
+Only disk0 (80 GiB system), disk1 (100 GiB, E:) and disk2 (100 GiB, F:) are present. Previous disk3 restore target is absent; no substitute target inferred. F: reports 107,170,430,976 free of 107,355,303,936 bytes, so do not assume the prior new backup remains there; inventory does not list files. Before restore dry-run, obtain inventory after a disposable target is reattached and confirm the actual retained archive path. No new disk write/snapshot authorized or performed by this review. Raw VM/disk/volume identifiers remain outside Git.
