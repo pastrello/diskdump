@@ -31,6 +31,8 @@ pub fn write_pending(r:&mut (impl Read+Send),w:&mut impl Write,size:u64,sector:u
 // retains the same handle. Every subsequent block access checks its original digest.
 pub struct DiskImage<R>{r:R,pub size:u64,pub sector:u64,pub digest:blake3::Hash,index:Vec<(u64,[u8;32])>,pos:u64,cache:Vec<u8>,cached:u64}
 impl<R:Read+Seek+Send> DiskImage<R>{
+    #[cfg(windows)]
+    pub fn get_ref(&self)->&R{&self.r}
     pub fn open(mut r:R,engine:&crate::engine::Engine)->Result<Self>{
         let mut header=[0;24];r.read_exact(&mut header)?;ensure!(&header[..8]==MAGIC,"whole-disk DDR v3 required (legacy volume backups cannot boot)");
         let size=u64::from_le_bytes(header[8..16].try_into()?);let sector=u64::from_le_bytes(header[16..24].try_into()?);

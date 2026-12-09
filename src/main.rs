@@ -5,6 +5,8 @@ mod engine;
 mod sparse;
 mod clone;
 mod disk_image;
+#[cfg(any(windows, test))]
+mod win_storage;
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, Subcommand};
 use std::{fs::{File, OpenOptions}, io::{Read, Write, BufReader, BufWriter, Seek, SeekFrom}, path::{Path, PathBuf}};

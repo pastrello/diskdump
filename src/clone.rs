@@ -115,12 +115,12 @@ mod win {
     use super::*;
     use std::{fs::{File,OpenOptions},os::windows::fs::OpenOptionsExt};
     #[derive(Debug,PartialEq,Eq,Clone)]
-    struct Disk{number:u32,size:u64,sector:u64,physical:u64,id:String,offline:bool,readonly:bool,boot:bool,system:bool,parts:u32,bus:String,style:String,model:String}
+    struct Disk{number:u32,size:u64,sector:u64,physical:u64,id:String,serial:String,offline:bool,readonly:bool,boot:bool,system:bool,parts:u32,bus:String,style:String,model:String}
     fn info(n:u32)->Result<Disk>{
         let script=format!("$ErrorActionPreference='Stop'; $d=Get-Disk -Number {n}; $p=@(Get-Partition -DiskNumber {n} -ErrorAction SilentlyContinue); [Console]::WriteLine(($d.Number,$d.Size,$d.LogicalSectorSize,$d.PhysicalSectorSize,$d.UniqueId,$d.IsOffline,$d.IsReadOnly,$d.IsBoot,$d.IsSystem,$d.NumberOfPartitions, $d.BusType,$d.PartitionStyle,$d.FriendlyName -join '|')); foreach($x in $p) {{ [Console]::Error.WriteLine(('Partition '+$x.PartitionNumber+' '+$x.Type+' '+$x.Offset+' '+$x.Size)) }}");
         let out=crate::ps(&script)?;let p:Vec<_>=out.split('|').collect();ensure!(p.len()==13,"invalid disk inventory");
         let boolean=|s:&str|->Result<bool>{match s.to_ascii_lowercase().as_str(){"true"=>Ok(true),"false"=>Ok(false),_=>anyhow::bail!("unknown disk flag")}};
-        let d=Disk{number:p[0].parse()?,size:p[1].parse()?,sector:p[2].parse()?,physical:p[3].parse()?,id:p[4].trim().to_string(),offline:boolean(p[5])?,readonly:boolean(p[6])?,boot:boolean(p[7])?,system:boolean(p[8])?,parts:p[9].parse()?,bus:p[10].to_string(),style:p[11].to_string(),model:p[12].to_string()};
+        let d=Disk{serial:crate::win_storage::serial(&OpenOptions::new().access_mode(0).share_mode(3).open(format!(r"\\.\PhysicalDrive{n}"))?)?,number:p[0].parse()?,size:p[1].parse()?,sector:p[2].parse()?,physical:p[3].parse()?,id:p[4].trim().to_string(),offline:boolean(p[5])?,readonly:boolean(p[6])?,boot:boolean(p[7])?,system:boolean(p[8])?,parts:p[9].parse()?,bus:p[10].to_string(),style:p[11].to_string(),model:p[12].to_string()};
         ensure!(d.number==n && !d.id.is_empty(),"missing disk identity");Ok(d)
     }
     fn open(n:u32,write:bool)->Result<File>{Ok(OpenOptions::new().read(true).write(write).share_mode(if write{0}else{3}).open(format!(r"\\.\PhysicalDrive{n}"))?)}
@@ -135,12 +135,16 @@ mod win {
         let mut size=0i64;
         let ok=unsafe{DeviceIoControl(f.as_raw_handle(),0x0007405c,std::ptr::null(),0,(&mut size as *mut i64).cast(),8,&mut got,std::ptr::null_mut())};
         if ok==0{return Err(std::io::Error::last_os_error()).context("query opened disk length");}
-        ensure!(got==8 && size>0 && size as u64==d.size,"opened disk size differs");Ok(())
+        ensure!(got==8 && size>0 && size as u64==d.size,"opened disk size differs");
+        ensure!(crate::win_storage::serial(f)?==d.serial,"opened disk serial differs");Ok(())
     }
-    struct SyncFile(File);
-    impl Read for SyncFile{fn read(&mut self,b:&mut [u8])->std::io::Result<usize>{self.0.read(b)}}
-    impl Write for SyncFile{fn write(&mut self,b:&[u8])->std::io::Result<usize>{self.0.write(b)}fn flush(&mut self)->std::io::Result<()>{self.0.sync_all()}}
+    struct SyncFile(File,Disk);
+    impl Read for SyncFile{fn read(&mut self,b:&mut [u8])->std::io::Result<usize>{check_handle(&self.0,&self.1).map_err(std::io::Error::other)?;self.0.read(b)}}
+    impl Write for SyncFile{fn write(&mut self,b:&[u8])->std::io::Result<usize>{check_handle(&self.0,&self.1).map_err(std::io::Error::other)?;self.0.write(b)}fn flush(&mut self)->std::io::Result<()>{check_handle(&self.0,&self.1).map_err(std::io::Error::other)?;self.0.sync_all()}}
     impl Seek for SyncFile{fn seek(&mut self,p:SeekFrom)->std::io::Result<u64>{self.0.seek(p)}}
+    struct CheckedSource(File,Disk);
+    impl Read for CheckedSource{fn read(&mut self,b:&mut [u8])->std::io::Result<usize>{check_handle(&self.0,&self.1).map_err(std::io::Error::other)?;self.0.read(b)}}
+    impl Seek for CheckedSource{fn seek(&mut self,p:SeekFrom)->std::io::Result<u64>{self.0.seek(p)}}
     #[derive(Clone,Debug,PartialEq,Eq)]
     struct HotSpec{efi:(u64,u64),ntfs:(u64,u64),volume:String,metadata:Vec<(u64,Vec<u8>)>}
     fn hot_spec(src:&mut File,s:&Disk)->Result<HotSpec>{
@@ -197,6 +201,7 @@ mod win {
         }
     }
     fn with_composite(mut src:File,s:&Disk,spec:HotSpec,smart:bool,operation:impl FnOnce(&mut Composite)->Result<()>)->Result<()>{
+        check_handle(&src,s)?;
         let efi=read_at(&mut src,spec.efi.0,spec.efi.1 as usize)?;
         ensure!(efi[82..90]==*b"FAT32   " && efi[510..512]==[0x55,0xaa],"EFI not recognized as FAT32");
         crate::vss::with_shadow(&spec.volume,|path,_|{
@@ -217,6 +222,7 @@ mod win {
             let mut regions=spec.metadata.clone();regions.push((spec.efi.0,efi.clone()));
             let mut composite=Composite{pos:0,size:s.size,regions,ntfs:spec.ntfs,shadow,map,source_read:0};
             operation(&mut composite)?;
+            check_handle(&src,s)?;
             println!("NTFS source bytes read: {}; skipped: {}",composite.source_read,spec.ntfs.1.saturating_sub(composite.source_read));
             ensure!(hot_spec(&mut src,s)?==spec && read_at(&mut src,spec.efi.0,spec.efi.1 as usize)?==efi,"source GPT or EFI changed during clone; do not boot target");
             Ok(())
@@ -235,20 +241,29 @@ mod win {
         crate::ps(&format!("$ErrorActionPreference='Stop'; $d=Get-Disk -Number {n}; if($d.NumberOfPartitions -gt 0) {{ Get-Partition -DiskNumber {n} | Format-Table PartitionNumber,DriveLetter,Type,GptType,Offset,Size -AutoSize | Out-String -Width 240 }}"))
     }
     fn source_unchanged(s:Option<&Disk>)->Result<bool>{match s{Some(d)=>Ok(info(d.number)?==*d),None=>Ok(true)}}
+    fn target_dependencies(t:&Disk)->Result<()>{
+        let script=format!("$TargetNumber={};\n{}",t.number,include_str!("windows_target_guard.ps1"));
+        let report=crate::ps(&script)?;
+        crate::win_storage::verify_dependencies(&report,t.number,|kind,value|{
+            if kind=="VOLUME"{crate::win_storage::volume_disk(value)}
+            else{crate::win_storage::dependency_disk(std::path::Path::new(value))}
+        })
+    }
     fn target_open(s:Option<&Disk>,t:&Disk,overwrite:bool,prepare:bool)->Result<SyncFile>{
+        target_dependencies(t)?;
         ensure!(source_unchanged(s)? && info(t.number)?==*t,"disk inventory changed before preparation");
         let mut expected=(*t).clone();
         if !t.offline {
             ensure!(prepare,"target must be offline");
-            // Limited boot/system and drive-letter pagefile checks. Crash dump,
-            // mounted-folder and VSS dependencies remain audit blockers; see docs.
+            // Dependency inventory above applies even to already-offline targets.
             let n=t.number;
             let id=t.id.replace('\'',"''");
-            crate::ps(&format!("$ErrorActionPreference='Stop'; $d=Get-Disk -Number {n}; if($d.UniqueId.Trim() -cne '{id}' -or $d.IsBoot -or $d.IsSystem -or $d.IsReadOnly -or $d.Size -ne {}) {{ throw 'Target identity/state changed' }}; $p=@(Get-Partition -DiskNumber {n} -ErrorAction Stop); foreach($x in $p) {{ if($x.IsBoot -or $x.IsSystem -or $x.IsActive -or $x.IsShadowCopy) {{ throw 'Protected target partition' }}; $v=Get-Volume -Partition $x -ErrorAction SilentlyContinue; if($v -and $v.HealthStatus -ne 'Healthy') {{ throw 'Unhealthy target volume' }} }}; $pf=@(Get-CimInstance Win32_PageFileUsage -ErrorAction Stop); foreach($x in $p) {{ if($x.DriveLetter -and @($pf | Where-Object {{ $_.Name.StartsWith(([string]$x.DriveLetter+':'),[System.StringComparison]::OrdinalIgnoreCase) }}).Count -gt 0) {{ throw 'Target contains pagefile' }} }}; $d | Set-Disk -IsOffline $true -ErrorAction Stop",t.size))?;
+            crate::ps(&format!("$ErrorActionPreference='Stop'; $d=Get-Disk -Number {n}; if($d.UniqueId.Trim() -cne '{id}' -or $d.IsBoot -or $d.IsSystem -or $d.IsReadOnly -or $d.Size -ne {}) {{ throw 'Target identity/state changed' }}; $d | Set-Disk -IsOffline $true -ErrorAction Stop",t.size))?;
             expected.offline=true;
         }
+        target_dependencies(&expected)?;
         ensure!(source_unchanged(s)? && info(t.number)?==expected,"disk inventory changed after preparation");
-        let mut dst=SyncFile(open(t.number,true).context("exclusive offline target open failed; no data written")?);
+        let mut dst=SyncFile(open(t.number,true).context("exclusive offline target open failed; no data written")?,expected.clone());
         check_handle(&dst.0,&expected)?;
         ensure!(source_unchanged(s)? && info(t.number)?==expected,"disk state changed after opening target");
         if !overwrite {
@@ -257,56 +272,59 @@ mod win {
         }
         Ok(dst)
     }
-    fn local_disk(path:&std::path::Path)->Result<u32>{
-        let text=path.to_str().context("invalid local path")?;
-        let text=text.strip_prefix(r"\\?\").unwrap_or(text);
-        let b=text.as_bytes();ensure!(b.len()>=3 && b[0].is_ascii_alphabetic() && b[1]==b':' && b[2]==b'\\',"local drive path required");
-        let letter=b[0].to_ascii_uppercase() as char;
-        let script=format!("$ErrorActionPreference='Stop'; $p=Get-Partition -DriveLetter '{letter}'; [Console]::WriteLine($p.DiskNumber)");
-        Ok(crate::ps(&script)?.parse()?)
-    }
     // Resolve mounted-folder and other reparse-point ambiguity conservatively.
     fn plain_path(path:&std::path::Path)->Result<std::path::PathBuf>{
-        use std::os::windows::fs::MetadataExt;
-        let p=path.canonicalize()?;
-        for a in p.ancestors(){if a.as_os_str().is_empty(){continue;}ensure!(std::fs::symlink_metadata(a)?.file_attributes() & 0x400==0,"reparse path unsupported");}
-        Ok(p)
+        crate::win_storage::plain_path(path)
     }
     pub(super) fn backup(source:&str,dest:&std::path::Path,engine:&crate::engine::Engine)->Result<()>{
         let n=crate::disk_number(source)?;let s=info(n)?;
         ensure!(s.boot && s.system && !s.offline && s.style=="GPT" && s.parts==3 && s.sector==512,"requires supported running GPT system disk");
-        let parent=plain_path(dest.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(std::path::Path::new(".")))?;
-        ensure!(local_disk(&parent)?!=n,"backup must be on a different local disk");
+        let parent=crate::win_storage::archive_directory(dest.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(std::path::Path::new(".")))?;
+        let archive_disk=parent.disk;
+        ensure!(archive_disk!=n,"backup must be on a different local disk");
+        let archive_guard=info(archive_disk)?;
+        ensure!(archive_guard.id!=s.id && archive_guard.serial!=s.serial,"backup disk aliases source");
         let name=dest.file_name().context("missing archive filename")?;
-        let plain=parent.to_str().context("invalid path")?;let dest=std::path::Path::new(plain.strip_prefix(r"\\?\").unwrap_or(plain)).join(name);
+        ensure!(!name.to_string_lossy().contains(':'),"alternate streams prohibited");
+        let display_dest=dest.to_path_buf();
+        let dest=parent.path.join(name);
         let mut src=open(n,false)?;check_handle(&src,&s)?;
         layout(&mut src,s.size,s.size,s.sector)?;let spec=hot_spec(&mut src,&s)?;
         ensure!(info(n)?==s,"source changed");
-        let mut w=std::io::BufWriter::new(crate::output(&dest)?);
+        let file=OpenOptions::new().read(true).write(true).create_new(true).share_mode(1).open(&dest)?;
+        ensure!(crate::win_storage::file_disk(&file)?==archive_disk,"created archive has unexpected disk ownership");
+        let mut w=std::io::BufWriter::new(file);
         let mut digest=None;
         with_composite(src,&s,spec,true,|composite|{
+            ensure!(info(archive_disk)?==archive_guard,"archive disk changed before capture");
             digest=Some(crate::disk_image::write_pending(composite,&mut w,s.size,s.sector,engine)?);
             w.flush()?;w.get_ref().sync_all()?;Ok(())
         })?;
+        ensure!(crate::win_storage::file_disk(w.get_ref())?==archive_disk && info(archive_disk)?==archive_guard,"archive disk changed during capture");
         // with_composite includes the post-capture EFI/GPT check and VSS cleanup.
         // Until both succeed the file has no final digest and is not restorable.
         w.write_all(digest.context("missing capture digest")?.as_bytes())?;
-        w.flush()?;w.get_ref().sync_all()?;drop(w);
-        let mut image=crate::disk_image::DiskImage::open(std::io::BufReader::new(crate::input(&dest)?),engine)?;
+        w.flush()?;w.get_ref().sync_all()?;
+        let mut file=w.into_inner().map_err(|e|e.into_error())?;
+        file.seek(SeekFrom::Start(0))?;
+        let mut image=crate::disk_image::DiskImage::open(std::io::BufReader::new(file),engine)?;
         layout(&mut image,s.size,s.size,s.sector)?;
-        println!("Whole-disk DDR v3 verified: {}",dest.display());Ok(())
+        println!("Whole-disk DDR v3 verified: {}",display_dest.display());Ok(())
     }
     pub(super) fn restore(image:&std::path::Path,target:&str,dry:bool,overwrite:bool,prepare:bool,confirm:Option<&str>,engine:&crate::engine::Engine)->Result<()>{
         let n=crate::disk_number(target)?;let t=info(n)?;
-        let path=plain_path(image)?;let archive_disk=local_disk(&path)?;
+        let path=plain_path(image)?;
+        let file=OpenOptions::new().read(true).share_mode(1).open(&path)?;
+        ensure!(file.metadata()?.is_file(),"regular archive required");
+        let archive_disk=crate::win_storage::file_disk(&file)?;
         ensure!(archive_disk!=n,"archive resides on destination disk");
         let guard=info(archive_disk)?;
+        ensure!(guard.id!=t.id && guard.serial!=t.serial,"archive disk aliases destination");
         ensure!(!t.boot && !t.system && !t.readonly,"protected destination");
         let m=t.model.to_ascii_lowercase();ensure!(matches!(t.bus.as_str(),"Virtual"|"File Backed Virtual") || m.contains("xensrc pv") || m.contains("qemu harddisk") || m.contains("vmware virtual") || m.contains("msft virtual"),"recognized virtual target required");
         ensure!(t.offline || prepare,"target requires --prepare-target");
         ensure!(overwrite || (t.parts==0 && t.style=="RAW"),"existing target requires --overwrite");
-        let file=OpenOptions::new().read(true).share_mode(1).open(&path)?;
-        ensure!(file.metadata()?.is_file(),"regular archive required");
+        target_dependencies(&t)?;
         let mut img=crate::disk_image::DiskImage::open(std::io::BufReader::new(file),engine)?;
         let size=img.size;let sector=img.sector;
         ensure!(sector==t.sector && t.physical==sector && t.size>=size,"target geometry incompatible or smaller");
@@ -315,9 +333,11 @@ mod win {
         println!("Archive verified; source bytes {size}; target {t:#?}; confirmation token: {token}");
         if dry{println!("DRY RUN: no disk writes");return Ok(());}
         ensure!(confirm==Some(token.as_str()),"exact --confirm token required");
-        ensure!(local_disk(&path)?==archive_disk,"archive disk changed");
+        ensure!(crate::win_storage::file_disk(img.get_ref().get_ref())?==archive_disk,"archive disk changed");
         let mut dst=target_open(Some(&guard),&t,overwrite,prepare)?;
+        ensure!(crate::win_storage::file_disk(img.get_ref().get_ref())?==archive_disk,"archive ownership changed before write");
         transfer(&mut img,&mut dst,size,t.size,sector,&plan)?;
+        ensure!(crate::win_storage::file_disk(img.get_ref().get_ref())?==archive_disk && source_unchanged(Some(&guard))?,"archive ownership changed during restore");
         println!("Restore PASS; target offline; boot validation required");Ok(())
     }
     pub(super) fn run(source:&str,target:&str,dry_run:bool,offline:bool,confirm:Option<&str>,online:bool,overwrite:bool,prepare:bool,smart:bool,resize:bool)->Result<()>{
@@ -325,7 +345,7 @@ mod win {
         let s=info(sn)?;let t=info(tn)?;
         println!("Source: {s:#?}\nTarget: {t:#?}");
         let mut blockers=Vec::new();
-        if s.id==t.id {blockers.push("duplicate disk identity");}
+        if s.id==t.id || s.serial==t.serial {blockers.push("duplicate disk identity");}
         if ![&s,&t].iter().all(|d| {let m=d.model.to_ascii_lowercase(); matches!(d.bus.as_str(),"Virtual"|"File Backed Virtual") || m.contains("xensrc pv") || m.contains("qemu harddisk") || m.contains("vmware virtual") || m.contains("msft virtual") }) {blockers.push("unrecognized virtual disk model");}
         if s.sector!=t.sector || s.physical!=t.physical || !matches!(s.sector,512|4096){blockers.push("sector geometry differs or unsupported");}
         if t.size<s.size{blockers.push("target smaller than source");}
@@ -344,6 +364,7 @@ mod win {
         for b in &blockers {println!("BLOCK: {b}");}
         let token=blake3::hash(format!("{:?}|{:?}|online={online}|overwrite={overwrite}|prepare={prepare}|smart={smart}|resize={resize}",s,t).as_bytes()).to_hex().to_string();
         if !blockers.is_empty(){if dry_run {println!("DRY RUN: blocked; no changes");} anyhow::bail!("clone prerequisites not met");}
+        target_dependencies(&t)?;
         let mut src=open(sn,false)?;check_handle(&src,&s)?;
         ensure!(info(sn)?==s && info(tn)?==t,"disk inventory changed");
         let plan=layout(&mut src,s.size,t.size,s.sector)?;
@@ -358,6 +379,7 @@ mod win {
             return hot_clone(src,&s,&t,&plan,hot.context("missing online plan")?,overwrite,prepare,smart,resize);
         }
         let mut dst=target_open(Some(&s),&t,overwrite,prepare)?;
+        let mut src=CheckedSource(src,s.clone());
         eprintln!("WARNING: destructive write to confirmed disk {tn}; keep original disconnected when booting clone");
         let started=std::time::Instant::now();
         transfer(&mut src,&mut dst,s.size,t.size,s.sector,&plan)?;

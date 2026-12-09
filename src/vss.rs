@@ -27,11 +27,13 @@ mod win {
     }
     fn check()->Result<()> {
         println!("{}",crate::ps("$ErrorActionPreference='Stop'; Get-Service VSS,swprv | Format-Table Name,Status,StartType")?);
-        for arg in ["writers","providers","shadowstorage"] {
+        for arg in ["writers","providers"] {
             println!("--- VSS {arg} ---");
             let status=Command::new("vssadmin.exe").args(["list",arg]).status()?;
             ensure!(status.success(),"vssadmin list {arg} failed: {status}");
         }
+        println!("--- VSS shadowstorage ---");
+        println!("{}",crate::ps(include_str!("windows_shadowstorage.ps1"))?);
         println!("Review writer status manually; this check does not certify application consistency.");
         Ok(())
     }
