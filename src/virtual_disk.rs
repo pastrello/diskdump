@@ -8,7 +8,7 @@ impl Format{
     pub fn from_path(p:&Path)->Option<Self>{match p.extension()?.to_str()?.to_ascii_lowercase().as_str(){"vhd"=>Some(Self::Vhd),"vhdx"=>Some(Self::Vhdx),_=>None}}
     fn driver(self)->&'static str{match self{Self::Vhd=>"vpc",Self::Vhdx=>"vhdx"}}
     fn options(self,fixed:bool)->&'static str{match (self,fixed){(Self::Vhd,_)=>"subformat=fixed,force_size=on",(Self::Vhdx,true)=>"subformat=fixed",(Self::Vhdx,false)=>"subformat=dynamic,block_state_zero=on"}}
-    fn validate(self,size:u64)->Result<()>{
+    pub(crate) fn validate(self,size:u64)->Result<()>{
         ensure!(size>0 && size%512==0,"virtual disk must have aligned 512-byte sectors");
         if self==Self::Vhd{ensure!(size%MIB==0 && size<=2040*1024*MIB,"fixed VHD requires 1 MiB alignment and at most 2040 GiB; no implicit resize");}
         Ok(())
@@ -70,17 +70,23 @@ pub fn produce(dest:&Path,fixed:bool,capture:impl FnOnce(&Path)->Result<u64>)->R
     let exe=qemu()?;let dest=abs(dest)?;unused(&dest)?;
     let parent=dest.parent().context("missing destination directory")?;
     #[cfg(windows)] let _guard=crate::win_storage::archive_directory(parent)?;
-    let stage=Stage::new(parent)?;let raw=stage.dir.join("source.raw");let tmp=stage.dir.join("image.tmp");
+    let stage=Stage::new(parent)?;
+    #[cfg(windows)] let stage_guard=crate::win_storage::archive_directory(&stage.dir)?;
+    #[cfg(windows)] ensure!(stage_guard.disk==_guard.disk,"staging directory disk mismatch");
+    let raw=stage.dir.join("source.raw");let tmp=stage.dir.join("image.tmp");
     println!("Virtual disk staging: {}",stage.dir.display());
     let size=capture(&raw)?;format.validate(size)?;
     ensure!(fs::metadata(&raw)?.len()==size,"staged RAW length mismatch");
+    #[cfg(windows)] ensure!(crate::win_storage::path_disk(&raw)?==stage_guard.disk,"staged RAW disk mismatch");
     let mut src=File::open(&raw)?;crate::clone::layout(&mut src,size,size,512)?;drop(src);
     let status=Command::new(&exe).args(["convert","-p","-f","raw","-O",format.driver(),"-o",format.options(fixed)]).arg(&raw).arg(&tmp).status()?;
     ensure!(status.success(),"qemu-img convert failed");
     check_size(&exe,&tmp,format,size)?;
     let status=Command::new(&exe).args(["compare","-p","-f","raw","-F",format.driver()]).arg(&raw).arg(&tmp).status()?;
     ensure!(status.success(),"virtual disk content comparison failed");
-    OpenOptions::new().read(true).write(true).open(&tmp)?.sync_all()?;
+    let result=OpenOptions::new().read(true).write(true).open(&tmp)?;
+    #[cfg(windows)] ensure!(crate::win_storage::file_disk(&result)?==stage_guard.disk,"virtual disk output ownership mismatch");
+    result.sync_all()?;drop(result);
     // Destination must not exist even if another process created it meanwhile.
     fs::hard_link(&tmp,&dest).context("publish verified image without replacing an existing file (requires hard-link support)")?;
     println!("Virtual disk verified: {} ({size} logical bytes)",dest.display());Ok(())
@@ -100,6 +106,7 @@ fn volume_mbr(size:u64,signature:u32)->Result<[u8;512]>{
     b[454..458].copy_from_slice(&2048u32.to_le_bytes());b[458..462].copy_from_slice(&((size/512) as u32).to_le_bytes());b[510]=0x55;b[511]=0xaa;Ok(b)
 }
 pub fn export(image:&Path,dest:&Path,fixed:bool,engine:&crate::engine::Engine)->Result<()>{
+    Format::from_path(dest).context("output must be .vhd or .vhdx")?;unused(dest)?;
     #[cfg(windows)] let checked=crate::win_storage::plain_path(image)?;
     #[cfg(not(windows))] let checked=image.to_owned();
     let mut opts=OpenOptions::new();opts.read(true);
@@ -114,16 +121,19 @@ pub fn export(image:&Path,dest:&Path,fixed:bool,engine:&crate::engine::Engine)->
         return produce(dest,fixed,|raw|{capture_raw(&mut img,size,raw)?;Ok(size)});
     }
     // DDR v2 is an NTFS volume, not a disk. Wrap it in a data-only MBR.
-    let h=crate::smart::Header::read(&mut reader)?;let volume=h.size;
-    let total=(MIB+volume).div_ceil(MIB)*MIB;
+    let h=crate::smart::Header::read(&mut reader).context("export requires DDR v2 NTFS volume or DDR v3 whole disk")?;let volume=h.size;
+    let total=MIB.checked_add(volume).context("volume size overflow")?.div_ceil(MIB).checked_mul(MIB).context("disk size overflow")?;
     Format::from_path(dest).context("invalid format")?.validate(total)?;
     reader.seek(SeekFrom::Start(0))?;
+    volume_mbr(volume,1)?;
     let verified=crate::smart::scan_with(&mut reader,None,None,engine)?;ensure!(verified==volume,"volume size mismatch");
     reader.seek(SeekFrom::Start(0))?;
     let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
     let sig=blake3::hash(&stamp.to_le_bytes());let mbr=volume_mbr(volume,u32::from_le_bytes(sig.as_bytes()[..4].try_into()?))?;
     produce(dest,fixed,|raw|{
-        let file=new_file(raw)?;let mut w=crate::sparse::Output::new(file,true)?;
+        let file=new_file(raw)?;
+        #[cfg(windows)] ensure!(crate::win_storage::file_disk(&file)?==crate::win_storage::path_disk(raw.parent().context("missing staging parent")?)?,"volume staging file ownership mismatch");
+        let mut w=crate::sparse::Output::new(file,true)?;
         w.write_all(&mbr)?;w.write_all(&vec![0;MIB as usize-512])?;
         ensure!(crate::smart::scan_with(&mut reader,Some(&mut w),None,engine)?==volume,"volume changed");
         w.write_all(&vec![0;(total-MIB-volume) as usize])?;w.finish(total)?;
@@ -158,4 +168,28 @@ mod tests{
  #[test]fn formats_and_geometry(){assert_eq!(Format::from_path(Path::new("x.VHDX")),Some(Format::Vhdx));assert!(Format::Vhd.validate(MIB).is_ok());assert!(Format::Vhd.validate(MIB+512).is_err());assert!(Format::Vhdx.validate(MIB+512).is_ok());}
  #[test]fn size_parser(){assert_eq!(virtual_size("{\"virtual-size\": 1048576, \"format\":\"vhdx\"}").unwrap(),MIB);assert!(virtual_size("{\"virtual-size\": 1.5}").is_err());assert!(virtual_size("{}").is_err());}
  #[test]fn wrapper(){let b=volume_mbr(16*MIB,123).unwrap();assert_eq!(b[450],7);assert_eq!(u32::from_le_bytes(b[454..458].try_into().unwrap()),2048);assert_eq!(u32::from_le_bytes(b[458..462].try_into().unwrap()),32768);assert_eq!(&b[510..],&[0x55,0xaa]);assert!(volume_mbr(513,1).is_err());}
+ // Runs against real qemu-img only when explicitly enabled in CI.
+ #[test]fn real_conversion(){
+    if std::env::var_os("DISKDUMP_TEST_QEMU").is_none(){return;}
+    let stage=Stage::new(&std::env::temp_dir()).unwrap();
+    let mbr=volume_mbr(MIB,123).unwrap();
+    let mut data=vec![0;2*MIB as usize];data[..512].copy_from_slice(&mbr);
+    data[MIB as usize+512..MIB as usize+1024].fill(42);
+    let engine=crate::engine::Engine::new(3,2).unwrap();
+    let input=stage.dir.join("backup.ddr");
+    let mut f=File::create(&input).unwrap();
+    crate::disk_image::write(&mut std::io::Cursor::new(&data),&mut f,data.len() as u64,512,&engine).unwrap();drop(f);
+    let result=(||->Result<()>{
+        for name in ["test.vhdx","test.vhd"]{
+            let path=stage.dir.join(name);
+            export(&input,&path,false,&engine)?;
+            ensure!(export(&input,&path,false,&engine).is_err(),"overwrite accepted");
+            fs::remove_file(&path)?;
+        }
+        Ok(())
+    })();
+    let _=fs::remove_file(&input);
+    for n in ["test.vhdx","test.vhd"]{let _=fs::remove_file(stage.dir.join(n));}
+    result.unwrap();
+ }
 }
