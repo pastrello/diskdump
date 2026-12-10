@@ -1,0 +1,28 @@
+name: Full portable packaging smoke
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/portable-native-mount]
+    paths:
+      - 'scripts/package-full.sh'
+      - '.github/workflows/portable-smoke.yml'
+permissions:
+  contents: read
+jobs:
+  package-smoke:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: mingw-w64-ucrt-x86_64-qemu-image-util mingw-w64-ucrt-x86_64-binutils
+      - name: Assemble and smoke-test local Full bundle
+        shell: msys2 {0}
+        run: |
+          bash scripts/package-full.sh target/release/diskdump.exe target/diskdump-full.zip
+          bsdtar -tf target/diskdump-full.zip
+      # No upload of third-party binaries: corresponding source review required.
