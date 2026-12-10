@@ -1,6 +1,6 @@
 //! Minimal local, read-only NBD server. No TCP, no automatic kernel attachment.
 use anyhow::{ensure,Context,Result};
-use std::{fs::{self,File,OpenOptions},io::{Read,Write,Seek,SeekFrom},os::unix::{fs::{DirBuilderExt,OpenOptionsExt,PermissionsExt},net::{UnixListener,UnixStream}},path::{Path,PathBuf}};
+use std::{fs::{self,OpenOptions},io::{Read,Write,Seek,SeekFrom},os::unix::{fs::{DirBuilderExt,OpenOptionsExt,PermissionsExt,MetadataExt},net::{UnixListener,UnixStream}},path::{Path,PathBuf}};
 const OPT_MAGIC:u64=0x49484156454f5054;
 const REP_MAGIC:u64=0x0003e889045565a9;
 const FLAGS:u16=3; // HAS_FLAGS | READ_ONLY
@@ -73,6 +73,8 @@ impl SocketDir{
         // Always create a fresh private directory. Never unlink pre-existing files.
         let dir=if dir.is_absolute(){dir.to_owned()}else{std::env::current_dir()?.join(dir)};
         let parent=dir.parent().context("missing socket parent")?.canonicalize()?;
+        let meta=fs::metadata(&parent)?;let uid=unsafe{libc::geteuid()};
+        ensure!(meta.is_dir() && (meta.uid()==uid || meta.uid()==0) && (meta.mode()&0o022==0 || meta.mode()&0o1000!=0),"socket parent must be owned by you/root and private or sticky");
         let name=dir.file_name().context("missing socket directory name")?;
         let dir=parent.join(name);
         fs::DirBuilder::new().mode(0o700).create(&dir).context("socket directory must not exist")?;
@@ -113,6 +115,27 @@ mod tests{
         s.write_all(&0x25609513u32.to_be_bytes())?;s.write_all(&0u16.to_be_bytes())?;s.write_all(&cmd.to_be_bytes())?;s.write_all(b"cookie00")?;s.write_all(&offset.to_be_bytes())?;s.write_all(&len.to_be_bytes())?;Ok(())
     }
     fn response(s:&mut UnixStream)->u32{assert_eq!(u32be(s).unwrap(),0x67446698);let e=u32be(s).unwrap();let mut cookie=[0;8];s.read_exact(&mut cookie).unwrap();assert_eq!(&cookie,b"cookie00");e}
+    #[test]fn real_qemu_client(){
+        if std::env::var("DISKDUMP_TEST_QEMU").as_deref()!=Ok("1"){return;}
+        let path=std::env::temp_dir().join(format!("diskdump-nbd-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let owned=SocketDir::new(&path).unwrap();
+        let listener=UnixListener::bind(&owned.socket).unwrap();listener.set_nonblocking(true).unwrap();
+        let raw=path.join("result.raw");
+        let uri=format!("nbd+unix:///?socket={}",owned.socket.display());
+        let mut child=std::process::Command::new("qemu-img").args(["convert","-f","raw","-O","raw",&uri]).arg(&raw).spawn().unwrap();
+        let start=std::time::Instant::now();
+        let client=loop{match listener.accept(){Ok((s,_))=>break Some(s),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock && start.elapsed()<std::time::Duration::from_secs(15)=>std::thread::sleep(std::time::Duration::from_millis(20)),_=>break None}};
+        let data=vec![42;1024*1024];
+        let result=if let Some(mut client)=client{
+            client.set_read_timeout(Some(std::time::Duration::from_secs(15))).unwrap();
+            client.set_write_timeout(Some(std::time::Duration::from_secs(15))).unwrap();
+            session(&mut client,&mut Cursor::new(&data),data.len() as u64)
+        }else{let _=child.kill();Err(anyhow::anyhow!("QEMU failed to connect"))};
+        if result.is_err(){let _=child.kill();}
+        let status=child.wait().unwrap();
+        let bytes=fs::read(&raw);let _=fs::remove_file(&raw);
+        result.unwrap();assert!(status.success());assert_eq!(bytes.unwrap(),data);
+    }
     #[test]fn read_only_and_bounds(){
         let (mut server,mut client)=UnixStream::pair().unwrap();
         let h=std::thread::spawn(move||session(&mut server,&mut Cursor::new(vec![42;4096]),4096));
