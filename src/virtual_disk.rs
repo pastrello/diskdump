@@ -170,7 +170,7 @@ mod tests{
  #[test]fn wrapper(){let b=volume_mbr(16*MIB,123).unwrap();assert_eq!(b[450],7);assert_eq!(u32::from_le_bytes(b[454..458].try_into().unwrap()),2048);assert_eq!(u32::from_le_bytes(b[458..462].try_into().unwrap()),32768);assert_eq!(&b[510..],&[0x55,0xaa]);assert!(volume_mbr(513,1).is_err());}
  // Runs against real qemu-img only when explicitly enabled in CI.
  #[test]fn real_conversion(){
-    if std::env::var_os("DISKDUMP_TEST_QEMU").is_none(){return;}
+    if std::env::var("DISKDUMP_TEST_QEMU").as_deref()!=Ok("1"){return;}
     let stage=Stage::new(&std::env::temp_dir()).unwrap();
     let mbr=volume_mbr(MIB,123).unwrap();
     let mut data=vec![0;2*MIB as usize];data[..512].copy_from_slice(&mbr);
