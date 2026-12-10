@@ -20,14 +20,15 @@ fn qemu()->Result<PathBuf>{
     // Resolve before launching so the staging directory cannot supply a binary.
     let name=if cfg!(windows){"qemu-img.exe"}else{"qemu-img"};
     let exe=if let Some(p)=std::env::var_os("DISKDUMP_QEMU_IMG"){
-        let p=PathBuf::from(p);ensure!(p.is_absolute(),"DISKDUMP_QEMU_IMG must be absolute");p
+        let p=PathBuf::from(p);ensure!(p.is_absolute(),"DISKDUMP_QEMU_IMG must be an absolute executable path. Run diskdump help qemu.");p
     }else{
         std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-            .filter(|p|p.is_absolute()).map(|p|p.join(name)).find(|p|p.is_file()).context("qemu-img not found; install QEMU or set DISKDUMP_QEMU_IMG to the executable")?
+            .filter(|p|p.is_absolute()).map(|p|p.join(name)).find(|p|p.is_file()).context(crate::cli_help::QEMU_HINT)?
     };
-    let exe=exe.canonicalize()?;ensure!(exe.is_file(),"qemu-img executable missing");
-    let status=Command::new(&exe).arg("--version").status()?;ensure!(status.success(),"qemu-img version check failed");Ok(exe)
+    let exe=exe.canonicalize().with_context(||format!("Cannot resolve qemu-img at {}. Check DISKDUMP_QEMU_IMG or run diskdump help qemu.",exe.display()))?;ensure!(exe.is_file(),"qemu-img path is not a file. Run diskdump help qemu.");
+    let status=Command::new(&exe).arg("--version").status().with_context(||format!("Cannot launch {}. Check runtime DLLs/dependencies; run diskdump help qemu.",exe.display()))?;ensure!(status.success(),"qemu-img version check failed; run diskdump help qemu");Ok(exe)
 }
+pub fn check_qemu()->Result<()>{let exe=qemu()?;println!("Resolved qemu-img: {}\nQEMU check: PASS",exe.display());Ok(())}
 fn new_file(p:&Path)->Result<File>{
     let mut o=OpenOptions::new();o.read(true).write(true).create_new(true);
     #[cfg(windows)] {use std::os::windows::fs::OpenOptionsExt;o.share_mode(1);}
