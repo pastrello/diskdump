@@ -21,7 +21,7 @@ enum Command {
     Dump { source: PathBuf, image: PathBuf, #[arg(long)] fixed:bool, #[arg(long)] offline: bool, #[arg(long)] online: bool, #[arg(long)] smart: bool, #[arg(long,default_value_t=3)] level:i32, #[arg(long,default_value_t=0)] threads:usize },
     List,
     Export { image:PathBuf, destination:PathBuf, #[arg(long)] fixed:bool, #[arg(long,default_value_t=0)] threads:usize },
-    Mount { image:PathBuf, #[arg(long)] readonly:bool, #[arg(long)] no_drive_letter:bool },
+    Mount { image:PathBuf, #[arg(long)] readonly:bool, #[arg(long)] no_drive_letter:bool, #[arg(long)] output:Option<PathBuf>, #[arg(long,default_value_t=0)] threads:usize },
     Unmount { image:PathBuf },
     Clone { source:String, target:String, #[arg(long)] dry_run:bool, #[arg(long)] offline:bool, #[arg(long)] online:bool, #[arg(long)] overwrite:bool, #[arg(long)] prepare_target:bool, #[arg(long)] smart:bool, #[arg(long)] resize:bool, #[arg(long)] confirm:Option<String> },
     Vss { #[command(subcommand)] action: vss::Action },
@@ -137,7 +137,11 @@ fn main() -> Result<()> {
     match Cli::parse().cmd {
         Command::List => list_disks(),
         Command::Export{image,destination,fixed,threads}=>virtual_disk::export(&image,&destination,fixed,&engine::Engine::new(3,threads)?),
-        Command::Mount{image,readonly,no_drive_letter}=>virtual_disk::mount(&image,readonly,no_drive_letter),
+        Command::Mount{image,readonly,no_drive_letter,output,threads}=>{
+            ensure!(readonly,"only --readonly mount is supported");
+            #[cfg(not(windows))] {let _=(image,no_drive_letter,output,threads);anyhow::bail!("native mount requires Windows");}
+            #[cfg(windows)] {if let Some(dest)=output{ensure!(virtual_disk::Format::from_path(&image).is_none(),"--output is for DDR archives");virtual_disk::export(&image,&dest,false,&engine::Engine::new(3,threads)?)?;virtual_disk::mount(&dest,readonly,no_drive_letter)}else{virtual_disk::mount(&image,readonly,no_drive_letter)}}
+        },
         Command::Unmount{image}=>virtual_disk::unmount(&image),
         Command::Clone{source,target,dry_run,offline,online,overwrite,prepare_target,smart,resize,confirm}=>clone::run(&source,&target,dry_run,offline,confirm.as_deref(),online,overwrite,prepare_target,smart,resize),
         Command::Vss{action} => vss::run(action),
