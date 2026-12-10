@@ -33,3 +33,6 @@ References:
 - https://learn.microsoft.com/en-us/azure/virtual-machines/linux/create-upload-generic
 - https://learn.microsoft.com/en-us/powershell/module/storage/mount-diskimage
 - https://learn.microsoft.com/en-us/powershell/module/storage/dismount-diskimage
+
+### Built-in help (0.4.1 candidate)
+`diskdump --help` lists commands; `diskdump <command> --help` describes options and examples. Use `diskdump help qemu` or `diskdump qemu` for Windows/Linux setup and `diskdump qemu --check` to resolve and test the configured executable. The check is read-only and does not install anything. Existing VHD/VHDX mounting does not require QEMU. On Windows use the x64 download linked from https://www.qemu.org/download/; Debian/Ubuntu use `sudo apt install qemu-utils`; Rocky/Alma/Fedora use `sudo dnf install qemu-img` (enabled distribution repositories). Explicit DISKDUMP_QEMU_IMG takes precedence over PATH. See the built-in guide for commands.
