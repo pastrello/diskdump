@@ -5,6 +5,7 @@ mod engine;
 mod sparse;
 mod clone;
 mod disk_image;
+mod virtual_disk;
 #[cfg(any(windows, test))]
 mod win_storage;
 use anyhow::{ensure, Context, Result};
@@ -17,8 +18,11 @@ const BLOCK: usize = 4 * 1024 * 1024;
 struct Cli { #[command(subcommand)] cmd: Command }
 #[derive(Subcommand)]
 enum Command {
-    Dump { source: PathBuf, image: PathBuf, #[arg(long)] offline: bool, #[arg(long)] online: bool, #[arg(long)] smart: bool, #[arg(long,default_value_t=3)] level:i32, #[arg(long,default_value_t=0)] threads:usize },
+    Dump { source: PathBuf, image: PathBuf, #[arg(long)] fixed:bool, #[arg(long)] offline: bool, #[arg(long)] online: bool, #[arg(long)] smart: bool, #[arg(long,default_value_t=3)] level:i32, #[arg(long,default_value_t=0)] threads:usize },
     List,
+    Export { image:PathBuf, destination:PathBuf, #[arg(long)] fixed:bool, #[arg(long,default_value_t=0)] threads:usize },
+    Mount { image:PathBuf, #[arg(long)] readonly:bool, #[arg(long)] no_drive_letter:bool },
+    Unmount { image:PathBuf },
     Clone { source:String, target:String, #[arg(long)] dry_run:bool, #[arg(long)] offline:bool, #[arg(long)] online:bool, #[arg(long)] overwrite:bool, #[arg(long)] prepare_target:bool, #[arg(long)] smart:bool, #[arg(long)] resize:bool, #[arg(long)] confirm:Option<String> },
     Vss { #[command(subcommand)] action: vss::Action },
     Bitmap { volume: String },
@@ -132,13 +136,16 @@ fn disk_arg(p:&Path)->Option<&str>{let s=p.to_str()?;let d=s.strip_prefix("disk"
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Command::List => list_disks(),
+        Command::Export{image,destination,fixed,threads}=>virtual_disk::export(&image,&destination,fixed,&engine::Engine::new(3,threads)?),
+        Command::Mount{image,readonly,no_drive_letter}=>virtual_disk::mount(&image,readonly,no_drive_letter),
+        Command::Unmount{image}=>virtual_disk::unmount(&image),
         Command::Clone{source,target,dry_run,offline,online,overwrite,prepare_target,smart,resize,confirm}=>clone::run(&source,&target,dry_run,offline,confirm.as_deref(),online,overwrite,prepare_target,smart,resize),
         Command::Vss{action} => vss::run(action),
         Command::Bitmap{volume} => analysis::bitmap(&volume),
         Command::Plan{disk,size} => analysis::plan(&disk,size.as_deref()),
         Command::Inspect{volume} => inspect_volume(&volume),
         Command::Read{image,offset,length,destination,fast} => read_range(&image,offset,length,&destination,fast),
-        Command::Dump{source,image,offline,online,smart,level,threads}=>{ensure!(online==smart && !(offline && online),"online and smart must be used together; conflicts with offline"); let start=std::time::Instant::now(); let engine=engine::Engine::new(level,threads)?; println!("ZSTD level {}; compression workers {}",engine.level,engine.threads); let result=if online && disk_arg(&source).is_some(){clone::backup(disk_arg(&source).unwrap(),&image,&engine)}else if online {smart::dump_online(&source,&image,&engine)} else {dump(&source,&image,offline,&engine)}; eprintln!("Total elapsed: {} ({})",engine::duration(start.elapsed()),if result.is_ok(){"PASS"}else{"FAIL"}); result.context("dump failed; incomplete output may remain")},
+        Command::Dump{source,image,fixed,offline,online,smart,level,threads}=>{if virtual_disk::Format::from_path(&image).is_some(){ensure!(online && smart && !offline,"virtual dump requires --online --smart and diskN source");ensure!(level==3 && threads==0,"virtual capture does not use DDR compression parameters");let disk=disk_arg(&source).context("virtual dump requires whole diskN source; export DDR v2 for volume backups")?;return clone::backup_virtual(disk,&image,fixed);}ensure!(!fixed,"--fixed is for VHD/VHDX only");ensure!(online==smart && !(offline && online),"online and smart must be used together; conflicts with offline"); let start=std::time::Instant::now(); let engine=engine::Engine::new(level,threads)?; println!("ZSTD level {}; compression workers {}",engine.level,engine.threads); let result=if online && disk_arg(&source).is_some(){clone::backup(disk_arg(&source).unwrap(),&image,&engine)}else if online {smart::dump_online(&source,&image,&engine)} else {dump(&source,&image,offline,&engine)}; eprintln!("Total elapsed: {} ({})",engine::duration(start.elapsed()),if result.is_ok(){"PASS"}else{"FAIL"}); result.context("dump failed; incomplete output may remain")},
         Command::Verify{image,threads}=>verify_file(&image,threads),
         Command::Info{image}=>verify_file(&image,0),
         Command::Restore{image,destination,sparse,threads,dry_run,overwrite,prepare_target,confirm}=>{
