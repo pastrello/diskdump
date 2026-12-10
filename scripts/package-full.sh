@@ -21,6 +21,8 @@ pkg=$stage/package
 tools=$pkg/tools/qemu
 mkdir -p "$tools/licenses"
 cp -- "$src" "$pkg/diskdump.exe"
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cp -- "$repo/README.md" "$repo/docs/FORMAT.md" "$repo/docs/PORTABLE-NATIVE-MOUNT.md" "$pkg/"
 cp -- "$qemu" "$tools/qemu-img.exe"
 declare -A seen=() owners=()
 queue=(qemu-img.exe)
