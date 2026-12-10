@@ -16,14 +16,21 @@ impl Format{
 }
 fn abs(p:&Path)->Result<PathBuf>{Ok(if p.is_absolute(){p.to_owned()}else{std::env::current_dir()?.join(p)})}
 fn qemu()->Result<PathBuf>{
-    // Require an explicitly selected absolute executable, or locate PATH only.
+    // Explicit override, executable-relative bundle, absolute PATH, known install locations.
     // Resolve before launching so the staging directory cannot supply a binary.
     let name=if cfg!(windows){"qemu-img.exe"}else{"qemu-img"};
     let exe=if let Some(p)=std::env::var_os("DISKDUMP_QEMU_IMG"){
         let p=PathBuf::from(p);ensure!(p.is_absolute(),"DISKDUMP_QEMU_IMG must be an absolute executable path. Run diskdump help qemu.");p
     }else{
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-            .filter(|p|p.is_absolute()).map(|p|p.join(name)).find(|p|p.is_file()).context(crate::cli_help::QEMU_HINT)?
+        let bundled=std::env::current_exe()?.parent().context("missing executable directory")?.join("tools").join("qemu").join(name);
+        let mut candidates=vec![bundled];
+        candidates.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .filter(|p|p.is_absolute()).map(|p|p.join(name)));
+        #[cfg(windows)]
+        for key in ["ProgramFiles","ProgramW6432"]{
+            if let Some(p)=std::env::var_os(key){let p=PathBuf::from(p);if p.is_absolute(){candidates.push(p.join("qemu").join(name));}}
+        }
+        candidates.into_iter().find(|p|p.is_file()).context(crate::cli_help::QEMU_HINT)?
     };
     let exe=exe.canonicalize().with_context(||format!("Cannot resolve qemu-img at {}. Check DISKDUMP_QEMU_IMG or run diskdump help qemu.",exe.display()))?;ensure!(exe.is_file(),"qemu-img path is not a file. Run diskdump help qemu.");
     let status=Command::new(&exe).arg("--version").status().with_context(||format!("Cannot launch {}. Check runtime DLLs/dependencies; run diskdump help qemu.",exe.display()))?;ensure!(status.success(),"qemu-img version check failed; run diskdump help qemu");Ok(exe)
