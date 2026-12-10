@@ -29,7 +29,9 @@ CHECK AND USE
 
 NOTES
   DISKDUMP_QEMU_IMG must name an absolute executable path, not a directory.
-  An explicitly configured path takes precedence over PATH.
+  Lookup: explicit override, tools/qemu beside diskdump, absolute PATH,
+  then known Windows installation directories. Trust the portable folder.
+  Local Windows full package builder: scripts/package-full.sh (MSYS2 UCRT64).
   Conversion uses temporary sparse RAW staging; allow space for staging plus output.
   Fixed VHD uses its full logical capacity. VHDX dynamic is not filesystem shrink.
   Windows native mounting only; use an isolated VM if disk identifiers collide.
