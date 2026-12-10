@@ -278,6 +278,7 @@ mod win {
     }
     pub(super) fn backup_virtual(source:&str,dest:&std::path::Path,fixed:bool)->Result<()>{
         let n=crate::disk_number(source)?;let s=info(n)?;
+        crate::virtual_disk::Format::from_path(dest).context("invalid virtual disk extension")?.validate(s.size)?;
         ensure!(s.boot && s.system && !s.offline && s.style=="GPT" && s.parts==3 && s.sector==512,"requires supported running GPT system disk");
         let parent=crate::win_storage::archive_directory(dest.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(std::path::Path::new(".")))?;
         let archive_disk=parent.disk;
