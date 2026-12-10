@@ -1,0 +1,35 @@
+# Virtual disk engine 0.4.1 (candidate)
+Branch derived from fix/ddr-v3-recovery-validation; no merge into main. This increment adds file-only VHDX/VHD creation and native read-only Windows mounting, using QEMU's mature image codec rather than writing an untested disk format or attaching a writable virtual disk to the host. QEMU is an optional external dependency for these new operations only; existing DDR/clone commands do not require it. No automatic installation or network access.
+
+## Prerequisites
+Use a trusted qemu-img executable (Windows or Linux), available in absolute PATH or configured via DISKDUMP_QEMU_IMG. Example PowerShell:
+~~~powershell
+$env:DISKDUMP_QEMU_IMG = 'C:\Program Files\qemu\qemu-img.exe'
+& $env:DISKDUMP_QEMU_IMG --version
+~~~
+Run Windows capture/mount elevated in disposable VM. Use a separate local disk with NTFS/sparse and hard-link support and sufficient free space. Linux exports require sparse/hard-link-capable local filesystem. Temporary RAW occupies allocated data and some metadata; budget for staging plus final image (fixed VHD logical size + 512 bytes). Space allocation is implementation/filesystem dependent. No automatic shrink. File output is published without replacing existing files, only after successful capture/cleanup and comparison. A hard interruption can leave a .diskdump-* staging directory containing sensitive plaintext; inspect and remove only your own abandoned directory manually. No guarantee of secure erasure.
+
+## CLI
+~~~powershell
+diskdump dump disk0 E:\windows.vhdx --online --smart
+diskdump dump disk0 E:\windows.vhd --online --smart --fixed
+diskdump export E:\windows-full.ddr E:\windows.vhdx
+diskdump export E:\windows-full.ddr E:\windows.vhd --fixed
+diskdump mount E:\windows.vhdx --readonly
+diskdump unmount E:\windows.vhdx
+diskdump mount E:\windows-full.ddr --readonly --output E:\inspect.vhdx
+diskdump unmount E:\inspect.vhdx
+~~~
+Disk number and drive letters are examples; inspect real identity before capture. Direct dump currently requires whole diskN with supported GPT EFI/MSR/NTFS VSS source; no intermediate DDR, but a temporary sparse RAW is used. Compression level/threads apply only to DDR, not virtual dump. VHDX defaults dynamic, --fixed optional; VHD always fixed. Export supports verified DDR v3 complete disks and DDR v2 NTFS volume (wrap into new data-only MBR partition at 1 MiB, no system boot guarantee); DDR v1 is untyped and rejected for virtual export. Old restore/read/verify paths unchanged. Mounting a DDR with --output converts first and retains the specified output after unmount. Mount existing VHD/VHDX does not require QEMU; native Mount-DiskImage with ReadOnly, optional --no-drive-letter. Native Windows policy can keep duplicate GPT IDs offline; use isolated helper VM and never force online alongside original. No mounting on Linux in this increment. Do not mount untrusted images on a production machine.
+
+## Verification and scope
+Use source/archive integrity checks, source layout validation, qemu-img convert with explicit formats, exact virtual size check, VHD file length check, qemu-img compare of decoded disk content against staging, then no-overwrite publication. VHD requires 1 MiB alignment, <=2040 GiB (conservative limit) and 512-byte sectors; QEMU VPC fixed force_size. These are Azure format prerequisites, not a guarantee of Azure guest compatibility. Guest boot generation, drivers, licensing and Azure provisioning preparation remain separate. VHDX preserves logical capacity; dynamic allocation is not shrink. No new physical writes, no direct DDR virtual driver, no image-level encryption. Capture is still crash-consistent VSS without writer coordination. 
+CI adds real QEMU conversions on Linux fixtures (DDR v3 VHD/VHDX, v2 wrapper, existing-file rejection); Windows compile/unit tests, native mounting and actual VSS virtual dump require real VM validation. Test mount data-only DDR v2 first; compare representative file hashes against source backup, unmount, then test v3 in isolated VM, direct VHDX capture, direct fixed VHD and isolated boot. Do not conflate fixture conversions with Windows lab or Azure validation.
+
+References:
+- https://www.qemu.org/docs/master/tools/qemu-img.html
+- https://www.qemu.org/docs/master/system/images.html
+- https://learn.microsoft.com/en-us/azure/virtual-machines/windows/prepare-for-upload-vhd-image
+- https://learn.microsoft.com/en-us/azure/virtual-machines/linux/create-upload-generic
+- https://learn.microsoft.com/en-us/powershell/module/storage/mount-diskimage
+- https://learn.microsoft.com/en-us/powershell/module/storage/dismount-diskimage
