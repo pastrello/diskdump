@@ -75,6 +75,7 @@ Virtual output requires qemu-img and temporary sparse RAW staging. See help qemu
   diskdump mount E:\backup.ddr --readonly --output E:\inspect.vhdx
   diskdump unmount E:\inspect.vhdx
 DDR conversion requires qemu-img; native VHD/VHDX mounting does not.
+Windows assigns eligible drive letters by default; use --no-drive-letter for inspection.
 Linux direct DDR: diskdump mount backup.ddr --readonly --socket-dir /tmp/ddr-session
 Connect nbd-client from another terminal; disconnect before stopping. No QEMU needed.
 If Windows reports a duplicate disk ID, use an isolated VM; never force online."#)]
@@ -83,7 +84,7 @@ If Windows reports a duplicate disk ID, use an isolated VM; never force online."
         image:PathBuf,
         /// Explicitly request read-only attachment (required)
         #[arg(long)] readonly:bool,
-        /// Do not automatically assign drive letters
+        /// Suppress automatic drive letters for inspection (default: assign eligible letters)
         #[arg(long)] no_drive_letter:bool,
         /// New VHD/VHDX file for DDR conversion; retained after unmount
         #[arg(long)] output:Option<PathBuf>,
