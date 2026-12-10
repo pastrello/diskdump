@@ -58,12 +58,35 @@ impl Drop for Stage{fn drop(&mut self){
     if self.keep_raw{eprintln!("Verified staging RAW retained: {}",self.dir.join("source.raw").display());return;}
     if let Err(e)=fs::remove_dir(&self.dir){eprintln!("WARNING: temporary directory {} retained: {e}",self.dir.display());}
 }}
+// Parse only the top-level image size. QEMU may repeat virtual-size inside
+// format-specific metadata. Reject duplicate root fields rather than silently
+// accepting the last one; ignore unknown, properly parsed JSON values.
 fn virtual_size(json:&str)->Result<u64>{
-    let key="\"virtual-size\"";let mut it=json.match_indices(key);let (i,_)=it.next().context("qemu-img info lacks virtual-size")?;
-    ensure!(it.next().is_none(),"ambiguous virtual-size");
-    let rest=json[i+key.len()..].trim_start().strip_prefix(':').context("invalid virtual-size")?.trim_start();
-    let n=rest.bytes().take_while(|b|b.is_ascii_digit()).count();ensure!(n>0,"invalid virtual-size number");
-    ensure!(rest[n..].trim_start().starts_with([',','}']),"invalid virtual-size terminator");Ok(rest[..n].parse()?)
+    use serde::de::{self,MapAccess,Visitor,IgnoredAny};
+    use serde::Deserializer;
+    struct ImageSize;
+    impl<'de> Visitor<'de> for ImageSize{
+        type Value=u64;
+        fn expecting(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+            f.write_str("a QEMU image info object with one unsigned integer virtual-size")
+        }
+        fn visit_map<A:MapAccess<'de>>(self,mut map:A)->std::result::Result<u64,A::Error>{
+            let mut size=None;
+            while let Some(key)=map.next_key::<String>()?{
+                if key=="virtual-size"{
+                    if size.is_some(){return Err(de::Error::duplicate_field("virtual-size"));}
+                    size=Some(map.next_value::<u64>()?);
+                }else{
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            size.ok_or_else(||de::Error::missing_field("virtual-size"))
+        }
+    }
+    let mut parser=serde_json::Deserializer::from_str(json);
+    let size=parser.deserialize_map(ImageSize).context("invalid qemu-img image info")?;
+    parser.end().context("unexpected trailing qemu-img JSON")?;
+    Ok(size)
 }
 fn check_size(exe:&Path,p:&Path,format:Format,size:u64)->Result<()>{
     let o=Command::new(exe).args(["info","--output=json","-f",format.driver()]).arg(p).output()?;
@@ -321,7 +344,24 @@ mod tests{
     assert!(d.seek(SeekFrom::End(1)).is_err());
  }
  #[test]fn formats_and_geometry(){assert_eq!(Format::from_path(Path::new("x.VHDX")),Some(Format::Vhdx));assert!(Format::Vhd.validate(MIB).is_ok());assert!(Format::Vhd.validate(MIB+512).is_err());assert!(Format::Vhdx.validate(MIB+512).is_ok());}
- #[test]fn size_parser(){assert_eq!(virtual_size("{\"virtual-size\": 1048576, \"format\":\"vhdx\"}").unwrap(),MIB);assert!(virtual_size("{\"virtual-size\": 1.5}").is_err());assert!(virtual_size("{}").is_err());}
+ #[test]fn size_parser(){
+    assert_eq!(virtual_size(r#"{"virtual-size":1048576,"format":"vhdx"}"#).unwrap(),MIB);
+    assert_eq!(virtual_size(r#"{"format-specific":{"data":{"virtual-size":99}},"virtual-size":85899345920,"filename":"virtual-size","nested":[{"virtual-size":12}]}"#).unwrap(),85899345920);
+    assert_eq!(virtual_size(r#"{"virtual\u002dsize":1048576}"#).unwrap(),MIB);
+    for bad in [
+        r#"{}"#,
+        r#"{"format-specific":{"virtual-size":1048576}}"#,
+        r#"{"virtual-size":1,"virtual-size":2}"#,
+        r#"{"virtual-size":-1}"#,
+        r#"{"virtual-size":1.5}"#,
+        r#"{"virtual-size":"1048576"}"#,
+        r#"{"virtual-size":null}"#,
+        r#"{"virtual-size":18446744073709551616}"#,
+        r#"{"virtual-size":1,"nested":{"x":}}"#,
+        r#"{"virtual-size":1} trailing"#,
+        r#"[{"virtual-size":1}]"#,
+    ]{assert!(virtual_size(bad).is_err(),"accepted invalid metadata: {bad}");}
+ }
  #[test]fn wrapper(){let b=volume_mbr(16*MIB,123).unwrap();assert_eq!(b[450],7);assert_eq!(u32::from_le_bytes(b[454..458].try_into().unwrap()),2048);assert_eq!(u32::from_le_bytes(b[458..462].try_into().unwrap()),32768);assert_eq!(&b[510..],&[0x55,0xaa]);assert!(volume_mbr(513,1).is_err());}
  // Runs against real qemu-img only when explicitly enabled in CI.
  #[test]fn real_conversion(){
