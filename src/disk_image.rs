@@ -34,7 +34,6 @@ impl<R:Read+Seek+Send> DiskImage<R>{
     #[cfg(windows)]
     pub fn get_ref(&self)->&R{&self.r}
     pub fn open(r:R,engine:&crate::engine::Engine)->Result<Self>{Self::open_inner(r,engine,false)}
-    #[cfg(any(target_os="linux",test))]
     pub fn open_volume(r:R,engine:&crate::engine::Engine)->Result<Self>{Self::open_inner(r,engine,true)}
     fn open_inner(mut r:R,engine:&crate::engine::Engine,volume:bool)->Result<Self>{
         let (size,sector,header)=if volume {
