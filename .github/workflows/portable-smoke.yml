@@ -1,10 +1,14 @@
-name: Full portable packaging smoke
+name: Full portable lab package
 on:
   workflow_dispatch:
   push:
     branches: [feat/portable-native-mount]
     paths:
       - 'scripts/package-full.sh'
+      - 'scripts/collect-qemu-sources.sh'
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - '.github/workflows/portable-smoke.yml'
 permissions:
   contents: read
@@ -19,10 +23,36 @@ jobs:
         with:
           msystem: UCRT64
           update: true
-          install: mingw-w64-ucrt-x86_64-qemu-image-util mingw-w64-ucrt-x86_64-binutils
-      - name: Assemble and smoke-test local Full bundle
+          install: mingw-w64-ucrt-x86_64-qemu-image-util mingw-w64-ucrt-x86_64-binutils git curl
+      - name: Assemble Full bundle and collect matching source archives
         shell: msys2 {0}
         run: |
-          bash scripts/package-full.sh target/release/diskdump.exe target/diskdump-full.zip
-          bsdtar -tf target/diskdump-full.zip
-      # No upload of third-party binaries: corresponding source review required.
+          disk_version=$(target/release/diskdump.exe --version | tr -d '\r' | awk '{print $2}')
+          qemu_version=$(/ucrt64/bin/qemu-img.exe --version | tr -d '\r' | awk 'NR==1 {print $3}')
+          mkdir -p dist
+          zip="dist/diskdump-$disk_version-windows-x86_64-full-qemu-$qemu_version.zip"
+          bash scripts/package-full.sh target/release/diskdump.exe "$zip" dist/qemu-sources
+          bsdtar -tf "$zip" > dist/CONTENTS.txt
+          grep -E '(^|/)tools/qemu/qemu-img\.exe
+ dist/CONTENTS.txt
+          grep -E '(^|/)VERSION\.txt
+ dist/CONTENTS.txt
+          (cd dist; sha256sum *.zip > SHA256SUMS.txt)
+      # Lab artifacts only. Publish sources first; no public stable release here.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: diskdump-qemu-sources
+          path: dist/qemu-sources/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: diskdump-windows-x86_64-full
+          path: |
+            dist/*.zip
+            dist/CONTENTS.txt
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
