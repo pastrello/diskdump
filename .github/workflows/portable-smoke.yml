@@ -23,7 +23,14 @@ jobs:
         with:
           msystem: UCRT64
           update: true
+          path-type: inherit
           install: mingw-w64-ucrt-x86_64-qemu-image-util mingw-w64-ucrt-x86_64-binutils git curl
+      - name: Test streamed conversion with real Windows QEMU
+        shell: msys2 {0}
+        run: |
+          export DISKDUMP_QEMU_IMG="$(cygpath -w /ucrt64/bin/qemu-img.exe)"
+          export DISKDUMP_TEST_QEMU=1
+          cargo test --locked virtual_disk::tests::real_conversion -- --nocapture
       - name: Assemble Full bundle and collect matching source archives
         shell: msys2 {0}
         run: |
