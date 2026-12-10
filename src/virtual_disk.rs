@@ -186,10 +186,16 @@ mod tests{
             ensure!(export(&input,&path,false,&engine).is_err(),"overwrite accepted");
             fs::remove_file(&path)?;
         }
+        let volume=stage.dir.join("volume.ddr");
+        let mut bytes=vec![0;2*MIB as usize];bytes[3..11].copy_from_slice(b"NTFS    ");bytes[11..13].copy_from_slice(&512u16.to_le_bytes());bytes[13]=8;bytes[510]=0x55;bytes[511]=0xaa;
+        let h=crate::smart::Header{size:bytes.len() as u64,cluster:4096,count:512,map:vec![0xff;64]};
+        let mut f=File::create(&volume)?;crate::smart::write_image(&mut std::io::Cursor::new(bytes),&mut f,&h)?;drop(f);
+        let wrapped=stage.dir.join("volume.vhdx");export(&volume,&wrapped,false,&engine)?;
+        fs::remove_file(volume)?;fs::remove_file(wrapped)?;
         Ok(())
     })();
     let _=fs::remove_file(&input);
-    for n in ["test.vhdx","test.vhd"]{let _=fs::remove_file(stage.dir.join(n));}
+    for n in ["test.vhdx","test.vhd","volume.ddr","volume.vhdx"]{let _=fs::remove_file(stage.dir.join(n));}
     result.unwrap();
  }
 }
