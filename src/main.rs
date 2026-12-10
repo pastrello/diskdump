@@ -7,6 +7,8 @@ mod clone;
 mod disk_image;
 mod virtual_disk;
 mod cli_help;
+mod nbd_protocol;
+mod stream_nbd;
 #[cfg(target_os="linux")]
 mod native_nbd;
 #[cfg(any(windows, test))]
@@ -52,7 +54,7 @@ Virtual output requires qemu-img and temporary sparse RAW staging. See help qemu
     /// List disks and their basic identity/state
     List,
     /// Export a verified DDR v2 volume or v3 disk to VHD/VHDX
-    #[command(after_help="Examples:\n  diskdump export backup.ddr backup.vhdx\n  diskdump export backup.ddr azure.vhd --fixed\nDDR v2 exports a data-only NTFS partition, not a bootable system.\nRequires qemu-img and space for sparse staging plus final image. Use --staging-dir on another volume if needed. See help qemu.")]
+    #[command(after_help="Examples:\n  diskdump export backup.ddr backup.vhdx\n  diskdump export backup.ddr azure.vhd --fixed\nDDR v2 exports a data-only NTFS partition, not a bootable system.\nRequires qemu-img. Default: stream verified DDR directly, no RAW file. Use --staging-dir or --keep-raw for legacy staging. See help qemu.")]
     Export {
         /// Input DDR v2/v3 archive
         image:PathBuf,
@@ -60,9 +62,9 @@ Virtual output requires qemu-img and temporary sparse RAW staging. See help qemu
         destination:PathBuf,
         /// Fixed virtual capacity (VHD always fixed, VHDX optional)
         #[arg(long)] fixed:bool,
-        /// Existing directory on another volume for temporary sparse RAW
+        /// Opt into legacy RAW staging in this existing directory
         #[arg(long)] staging_dir:Option<PathBuf>,
-        /// Retain completed RAW if conversion fails (contains unencrypted data)
+        /// Opt into legacy staging; retain completed RAW on failure (plaintext)
         #[arg(long)] keep_raw:bool,
         /// Archive verification workers (0=auto; 1-16)
         #[arg(long,default_value_t=0)] threads:usize
@@ -87,7 +89,7 @@ If Windows reports a duplicate disk ID, use an isolated VM; never force online."
         #[arg(long)] output:Option<PathBuf>,
         /// Linux only: create a new private directory for foreground read-only NBD
         #[arg(long,conflicts_with_all=["output","no_drive_letter"])] socket_dir:Option<PathBuf>,
-        /// Existing directory for temporary RAW when exporting DDR with --output
+        /// Opt into legacy RAW staging in this directory (with --output)
         #[arg(long,requires="output")] staging_dir:Option<PathBuf>,
         /// Retain completed RAW if conversion fails (contains unencrypted data)
         #[arg(long,requires="output")] keep_raw:bool,
