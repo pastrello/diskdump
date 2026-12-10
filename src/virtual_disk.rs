@@ -176,6 +176,68 @@ fn volume_mbr(size:u64,signature:u32)->Result<[u8;512]>{
     b[450]=0x07;b[447..450].copy_from_slice(&[0xfe,0xff,0xff]);b[451..454].copy_from_slice(&[0xfe,0xff,0xff]);
     b[454..458].copy_from_slice(&2048u32.to_le_bytes());b[458..462].copy_from_slice(&((size/512) as u32).to_le_bytes());b[510]=0x55;b[511]=0xaa;Ok(b)
 }
+// A virtual image is produced in the destination directory, not in a RAW file.
+// Compare the output against a second independent read of the verified DDR.
+fn produce_stream(dest:&Path,fixed:bool,image:&mut (impl Read+Seek),size:u64)->Result<()>{
+    let format=Format::from_path(dest).context("output must be .vhd or .vhdx")?;
+    format.validate(size)?;
+    let exe=qemu()?;let dest=abs(dest)?;unused(&dest)?;
+    let parent=dest.parent().context("missing destination directory")?;
+    #[cfg(windows)] let guard=crate::win_storage::archive_directory(parent)?;
+    let free=available(parent)?;
+    println!("Direct DDR conversion (no intermediate RAW): {:.2} GiB logical; {:.2} GiB destination free",gib(size),gib(free));
+    if format==Format::Vhd || fixed{
+        let minimum=if format==Format::Vhd{size.checked_add(512).context("fixed VHD size overflow")?}else{size};
+        ensure!(free>=minimum,"insufficient free space for fixed image: {:.2} GiB minimum",gib(minimum));
+    }
+    let stage=Stage::new(parent)?;
+    #[cfg(windows)] let out_guard=crate::win_storage::archive_directory(&stage.dir)?;
+    #[cfg(windows)] ensure!(out_guard.disk==guard.disk,"output directory disk mismatch");
+    let tmp=stage.dir.join("image.tmp");
+    let mut cmd=Command::new(&exe);
+    // Single coroutine keeps the bounded single-block DDR cache effective.
+    cmd.args(["convert","-p","-m","1","-f","raw","-O",format.driver(),"-o",format.options(fixed)]);
+    crate::stream_nbd::run(image,size,&mut cmd,&[tmp.as_os_str()]).context("streamed conversion failed; no final image published")?;
+    check_size(&exe,&tmp,format,size)?;
+    println!("Comparing virtual image against original verified DDR (no RAW)...");
+    let mut cmd=Command::new(&exe);cmd.args(["compare","-p","-f","raw","-F",format.driver()]);
+    crate::stream_nbd::run(image,size,&mut cmd,&[tmp.as_os_str()]).context("streamed content comparison failed")?;
+    let result=OpenOptions::new().read(true).write(true).open(&tmp)?;
+    #[cfg(windows)] ensure!(crate::win_storage::file_disk(&result)?==out_guard.disk,"virtual disk output ownership mismatch");
+    result.sync_all()?;drop(result);
+    fs::hard_link(&tmp,&dest).context("publish verified image without overwriting existing file")?;
+    println!("Virtual disk verified: {} ({size} logical bytes; no RAW)",dest.display());Ok(())
+}
+// DDR v2 contains a volume, not a bootable disk. Synthesize the same 1 MiB
+// MBR prefix and zero padding used by the existing staging path.
+struct VolumeDisk<R>{volume:R,volume_size:u64,size:u64,pos:u64,mbr:[u8;512]}
+impl<R:Read+Seek> Read for VolumeDisk<R>{
+    fn read(&mut self,b:&mut [u8])->std::io::Result<usize>{
+        if self.pos>=self.size || b.is_empty(){return Ok(0);}
+        let n=(self.size-self.pos).min(b.len() as u64) as usize;
+        if self.pos<512{
+            let k=n.min((512-self.pos) as usize);
+            b[..k].copy_from_slice(&self.mbr[self.pos as usize..self.pos as usize+k]);self.pos+=k as u64;return Ok(k);
+        }
+        if self.pos<MIB{
+            let k=n.min((MIB-self.pos) as usize);b[..k].fill(0);self.pos+=k as u64;return Ok(k);
+        }
+        let off=self.pos-MIB;
+        if off<self.volume_size{
+            let k=n.min((self.volume_size-off) as usize);
+            self.volume.seek(SeekFrom::Start(off))?;
+            self.volume.read_exact(&mut b[..k])?;self.pos+=k as u64;return Ok(k);
+        }
+        b[..n].fill(0);self.pos+=n as u64;Ok(n)
+    }
+}
+impl<R> Seek for VolumeDisk<R>{
+    fn seek(&mut self,p:SeekFrom)->std::io::Result<u64>{
+        let n=match p{SeekFrom::Start(v)=>v as i128,SeekFrom::Current(v)=>self.pos as i128+v as i128,SeekFrom::End(v)=>self.size as i128+v as i128};
+        if n<0 || n>self.size as i128{return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"volume disk seek out of bounds"));}
+        self.pos=n as u64;Ok(self.pos)
+    }
+}
 #[cfg(test)]
 pub fn export(image:&Path,dest:&Path,fixed:bool,engine:&crate::engine::Engine)->Result<()>{export_with_options(image,dest,fixed,engine,None,false)}
 pub fn export_with_options(image:&Path,dest:&Path,fixed:bool,engine:&crate::engine::Engine,staging:Option<&Path>,keep_raw:bool)->Result<()>{
@@ -185,12 +247,15 @@ pub fn export_with_options(image:&Path,dest:&Path,fixed:bool,engine:&crate::engi
     let mut opts=OpenOptions::new();opts.read(true);
     #[cfg(windows)] {use std::os::windows::fs::OpenOptionsExt;opts.share_mode(1);}
     let file=opts.open(&checked)?;ensure!(file.metadata()?.is_file(),"regular DDR file required");
+    #[cfg(target_os="linux")] {use std::os::fd::AsRawFd;ensure!(unsafe{libc::flock(file.as_raw_fd(),libc::LOCK_SH|libc::LOCK_NB)}==0,"archive is locked for writing");}
     let mut reader=BufReader::new(file);
     if crate::disk_image::is_disk(&mut reader)?{
         let mut img=crate::disk_image::DiskImage::open(reader,engine)?;let size=img.size;let sector=img.sector;
         crate::clone::layout(&mut img,size,size,sector)?;
         Format::from_path(dest).context("invalid format")?.validate(size)?;
         img.seek(SeekFrom::Start(0))?;
+        if staging.is_none() && !keep_raw{return produce_stream(dest,fixed,&mut img,size);}
+        println!("Legacy RAW staging explicitly selected");
         return produce_with_options(dest,fixed,staging,keep_raw,|raw|{capture_raw(&mut img,size,raw)?;Ok(size)});
     }
     // DDR v2 is an NTFS volume, not a disk. Wrap it in a data-only MBR.
@@ -199,10 +264,20 @@ pub fn export_with_options(image:&Path,dest:&Path,fixed:bool,engine:&crate::engi
     Format::from_path(dest).context("invalid format")?.validate(total)?;
     reader.seek(SeekFrom::Start(0))?;
     volume_mbr(volume,1)?;
-    let verified=crate::smart::scan_with(&mut reader,None,None,engine)?;ensure!(verified==volume,"volume size mismatch");
-    reader.seek(SeekFrom::Start(0))?;
     let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
     let sig=blake3::hash(&stamp.to_le_bytes());let mbr=volume_mbr(volume,u32::from_le_bytes(sig.as_bytes()[..4].try_into()?))?;
+    if staging.is_none() && !keep_raw{
+        let mut img=crate::disk_image::DiskImage::open_volume(reader,engine)?;
+        ensure!(img.size==volume,"volume size changed");
+        let mut boot=[0;512];img.read_exact(&mut boot)?;
+        ensure!(&boot[3..11]==b"NTFS    " && boot[510..512]==[0x55,0xaa] && u16::from_le_bytes([boot[11],boot[12]])==512,"unsupported NTFS volume boot sector");
+        let mut disk=VolumeDisk{volume:img,volume_size:volume,size:total,pos:0,mbr};
+        crate::clone::layout(&mut disk,total,total,512)?;
+        println!("DDR v2 exported as data-only disk; not a bootable system backup");
+        return produce_stream(dest,fixed,&mut disk,total);
+    }
+    let verified=crate::smart::scan_with(&mut reader,None,None,engine)?;ensure!(verified==volume,"volume size mismatch");
+    reader.seek(SeekFrom::Start(0))?;
     produce_with_options(dest,fixed,staging,keep_raw,|raw|{
         let file=new_file(raw)?;
         #[cfg(windows)] ensure!(crate::win_storage::file_disk(&file)?==crate::win_storage::path_disk(raw.parent().context("missing staging parent")?)?,"volume staging file ownership mismatch");
@@ -238,6 +313,13 @@ pub fn unmount(image:&Path)->Result<()>{
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]fn virtual_volume_boundaries(){
+    let bytes=vec![77;MIB as usize+512];
+    let mut d=VolumeDisk{volume:std::io::Cursor::new(&bytes),volume_size:bytes.len() as u64,size:3*MIB,pos:0,mbr:volume_mbr(bytes.len() as u64,123).unwrap()};
+    let mut b=[0;4];d.seek(SeekFrom::Start(MIB-2)).unwrap();d.read_exact(&mut b).unwrap();assert_eq!(b,[0,0,77,77]);
+    d.seek(SeekFrom::Start(MIB+bytes.len() as u64-2)).unwrap();d.read_exact(&mut b).unwrap();assert_eq!(b,[77,77,0,0]);
+    assert!(d.seek(SeekFrom::End(1)).is_err());
+ }
  #[test]fn formats_and_geometry(){assert_eq!(Format::from_path(Path::new("x.VHDX")),Some(Format::Vhdx));assert!(Format::Vhd.validate(MIB).is_ok());assert!(Format::Vhd.validate(MIB+512).is_err());assert!(Format::Vhdx.validate(MIB+512).is_ok());}
  #[test]fn size_parser(){assert_eq!(virtual_size("{\"virtual-size\": 1048576, \"format\":\"vhdx\"}").unwrap(),MIB);assert!(virtual_size("{\"virtual-size\": 1.5}").is_err());assert!(virtual_size("{}").is_err());}
  #[test]fn wrapper(){let b=volume_mbr(16*MIB,123).unwrap();assert_eq!(b[450],7);assert_eq!(u32::from_le_bytes(b[454..458].try_into().unwrap()),2048);assert_eq!(u32::from_le_bytes(b[458..462].try_into().unwrap()),32768);assert_eq!(&b[510..],&[0x55,0xaa]);assert!(volume_mbr(513,1).is_err());}
