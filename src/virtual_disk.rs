@@ -95,6 +95,41 @@ fn check_size(exe:&Path,p:&Path,format:Format,size:u64)->Result<()>{
     if format==Format::Vhd{ensure!(fs::metadata(p)?.len()==size+512,"fixed VHD file length must equal logical size + 512");}
     Ok(())
 }
+// Windows Virtual Disk APIs reject sparse, compressed or EFS-encrypted
+// backing files. Normalize only our own newly converted output, never inputs
+// or an existing image requested for mount.
+#[cfg(windows)]
+fn mountable_attributes(attrs:u32)->Result<()>{
+    ensure!(attrs&0x800==0,"VHD/VHDX backing file uses NTFS compression; choose an uncompressed destination");
+    ensure!(attrs&0x4000==0,"VHD/VHDX backing file uses EFS encryption; choose an unencrypted destination");
+    ensure!(attrs&0x200==0,"VHD/VHDX backing file is sparse; with the image detached, check free space and use fsutil sparse setflag <file> 0, or export again");
+    Ok(())
+}
+#[cfg(windows)]
+fn normalize_output(path:&Path,parent:&Path,expected_disk:u32)->Result<()>{
+    use std::os::windows::fs::{MetadataExt,OpenOptionsExt};
+    let f=OpenOptions::new().read(true).write(true).share_mode(1).open(path)?;
+    ensure!(f.metadata()?.is_file(),"expected regular converted image");
+    ensure!(crate::win_storage::file_disk(&f)?==expected_disk,"converted image disk mismatch");
+    let attrs=f.metadata()?.file_attributes();
+    mountable_attributes(attrs&!0x200)?;
+    if attrs&0x200!=0{
+        let length=f.metadata()?.len();
+        let used=allocated(path)?;
+        let free=available(parent)?;
+        // Approximation: allocation granularity, metadata, quotas and races
+        // may still require more space; the native operation must succeed.
+        let additional=length.saturating_sub(used);
+        println!("Removing SparseFile in place: estimated additional {:.2} GiB; available {:.2} GiB",gib(additional),gib(free));
+        ensure!(free>=additional,"insufficient free space to normalize VHD/VHDX; need about {:.2} GiB more",gib(additional));
+        crate::sparse::clear(&f)?;
+        ensure!(f.metadata()?.len()==length,"converted file length changed while clearing sparse attribute");
+    }
+    mountable_attributes(f.metadata()?.file_attributes())?;
+    f.sync_all()?;
+    println!("Windows VHD/VHDX attributes: PASS (not sparse, compressed or EFS-encrypted)");
+    Ok(())
+}
 // Free space and allocated-size diagnostics. Dynamic VHDX allocation depends on
 // virtual blocks and metadata; allocated RAW bytes are an estimate, not a bound.
 #[cfg(windows)]
@@ -175,6 +210,7 @@ fn produce_with_options(dest:&Path,fixed:bool,staging:Option<&Path>,keep_raw:boo
         if let Ok(free)=available(parent){eprintln!("Destination free after conversion failure: {:.2} GiB",gib(free));}
         anyhow::bail!("qemu-img convert failed ({status}); check destination capacity/filesystem and QEMU version. Use --staging-dir on another volume and --keep-raw to retain a verified RAW on export failure.");
     }
+    #[cfg(windows)] normalize_output(&tmp,parent,out_guard.disk)?;
     check_size(&exe,&tmp,format,size)?;
     let status=Command::new(&exe).args(["compare","-p","-f","raw","-F",format.driver()]).arg(&raw).arg(&tmp).status()?;
     ensure!(status.success(),"virtual disk content comparison failed");
@@ -221,6 +257,7 @@ fn produce_stream(dest:&Path,fixed:bool,image:&mut (impl Read+Seek),size:u64)->R
     // Single coroutine keeps the bounded single-block DDR cache effective.
     cmd.args(["convert","-p","-m","1","-f","raw","-O",format.driver(),"-o",format.options(fixed)]);
     crate::stream_nbd::run(image,size,&mut cmd,&[tmp.as_os_str()]).context("streamed conversion failed; no final image published")?;
+    #[cfg(windows)] normalize_output(&tmp,parent,out_guard.disk)?;
     check_size(&exe,&tmp,format,size)?;
     println!("Comparing virtual image against original verified DDR (no RAW)...");
     let mut cmd=Command::new(&exe);cmd.args(["compare","-p","-f","raw","-F",format.driver()]);
@@ -318,6 +355,9 @@ pub fn mount(image:&Path,readonly:bool,no_drive_letter:bool)->Result<()>{
     ensure!(Format::from_path(image).is_some(),"mount requires VHD/VHDX; export DDR first");
     #[cfg(windows)] {
         let path=crate::win_storage::plain_path(image)?;
+        use std::os::windows::fs::MetadataExt;
+        let meta=fs::metadata(&path)?;ensure!(meta.is_file(),"mount requires regular image file");
+        mountable_attributes(meta.file_attributes())?;
         let text=path.to_str().context("invalid path")?;let text=text.strip_prefix(r"\\?\").unwrap_or(text).replace('\'',"''");
         let flag=if no_drive_letter{" -NoDriveLetter"}else{""};
         let script=format!("$ErrorActionPreference='Stop'; $p='{text}'; if((Get-DiskImage -ImagePath $p).Attached) {{ throw 'Image already attached' }}; Mount-DiskImage -ImagePath $p -Access ReadOnly{flag} -PassThru | Format-List ImagePath,Attached,DevicePath; Get-DiskImage -ImagePath $p | Get-Disk | Format-Table Number,IsOffline,IsReadOnly,Size");
@@ -336,6 +376,11 @@ pub fn unmount(image:&Path)->Result<()>{
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[cfg(windows)]
+ #[test]fn mount_attributes(){
+    assert!(mountable_attributes(0x20).is_ok());
+    for attrs in [0x200,0x800,0x4000,0x4200]{assert!(mountable_attributes(attrs).is_err());}
+ }
  #[test]fn virtual_volume_boundaries(){
     let bytes=vec![77;MIB as usize+512];
     let mut d=VolumeDisk{volume:std::io::Cursor::new(&bytes),volume_size:bytes.len() as u64,size:3*MIB,pos:0,mbr:volume_mbr(bytes.len() as u64,123).unwrap()};
@@ -378,17 +423,20 @@ mod tests{
         for name in ["test.vhdx","test.vhd"]{
             let path=stage.dir.join(name);
             export(&input,&path,false,&engine)?;
+            #[cfg(windows)] {use std::os::windows::fs::MetadataExt;mountable_attributes(fs::metadata(&path)?.file_attributes())?;}
             ensure!(export(&input,&path,false,&engine).is_err(),"overwrite accepted");
             fs::remove_file(&path)?;
         }
         let separate=stage.dir.join("separate");fs::create_dir(&separate)?;
         let separated=stage.dir.join("separated.vhdx");export_with_options(&input,&separated,false,&engine,Some(&separate),true)?;
+        #[cfg(windows)] {use std::os::windows::fs::MetadataExt;mountable_attributes(fs::metadata(&separated)?.file_attributes())?;}
         ensure!(fs::read_dir(&separate)?.next().is_none(),"staging leaked on success");fs::remove_dir(&separate)?;fs::remove_file(&separated)?;
         let volume=stage.dir.join("volume.ddr");
         let mut bytes=vec![0;2*MIB as usize];bytes[3..11].copy_from_slice(b"NTFS    ");bytes[11..13].copy_from_slice(&512u16.to_le_bytes());bytes[13]=8;bytes[510]=0x55;bytes[511]=0xaa;
         let h=crate::smart::Header{size:bytes.len() as u64,cluster:4096,count:512,map:vec![0xff;64]};
         let mut f=File::create(&volume)?;crate::smart::write_image(&mut std::io::Cursor::new(bytes),&mut f,&h)?;drop(f);
         let wrapped=stage.dir.join("volume.vhdx");export(&volume,&wrapped,false,&engine)?;
+        #[cfg(windows)] {use std::os::windows::fs::MetadataExt;mountable_attributes(fs::metadata(&wrapped)?.file_attributes())?;}
         fs::remove_file(volume)?;fs::remove_file(wrapped)?;
         Ok(())
     })();
