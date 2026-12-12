@@ -10,7 +10,10 @@ pub fn directory() -> Result<PathBuf> {
     }
     let mut buffer = vec![0u16; 32768];
     let n = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
-    ensure!(n > 0 && n < buffer.len(), "cannot resolve Windows system directory");
+    ensure!(
+        n > 0 && n < buffer.len(),
+        "cannot resolve Windows system directory"
+    );
     use std::os::windows::ffi::OsStringExt;
     Ok(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..n])))
 }
@@ -24,8 +27,14 @@ pub fn command(name: &str) -> Result<Command> {
     };
     let mut cmd = Command::new(system.join(relative));
     cmd.current_dir(&system);
-    cmd.env("PATH", std::env::join_paths([&system]).context("system PATH")?);
-    cmd.env("PSModulePath", system.join(r"WindowsPowerShell\v1.0\Modules"));
+    cmd.env(
+        "PATH",
+        std::env::join_paths([&system]).context("system PATH")?,
+    );
+    cmd.env(
+        "PSModulePath",
+        system.join(r"WindowsPowerShell\v1.0\Modules"),
+    );
     Ok(cmd)
 }
 
@@ -36,10 +45,26 @@ mod tests {
     fn helpers_use_system_paths() {
         let system = directory().unwrap();
         let cmd = command("powershell.exe").unwrap();
-        assert_eq!(PathBuf::from(cmd.get_program()), system.join(r"WindowsPowerShell\v1.0\powershell.exe"));
+        assert_eq!(
+            PathBuf::from(cmd.get_program()),
+            system.join(r"WindowsPowerShell\v1.0\powershell.exe")
+        );
         assert_eq!(cmd.get_current_dir(), Some(system.as_path()));
         assert!(command("..\\powershell.exe").is_err());
-        let out = command("powershell.exe").unwrap().args(["-NoProfile", "-NonInteractive", "-Command", "Get-Command Get-Disk,Get-CimInstance -ErrorAction Stop | Out-Null"]).output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let out = command("powershell.exe")
+            .unwrap()
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-Command Get-Disk,Get-CimInstance -ErrorAction Stop | Out-Null",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

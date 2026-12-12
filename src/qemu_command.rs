@@ -6,13 +6,15 @@ pub fn command(exe: &Path) -> Result<Command> {
     let parent = exe.parent().context("QEMU parent directory")?;
     let mut cmd = Command::new(exe);
     cmd.current_dir(parent).env_clear();
-    #[cfg(windows)] {
+    #[cfg(windows)]
+    {
         let system = crate::system_command::directory()?;
         let root = system.parent().context("Windows directory")?;
         cmd.env("SystemRoot", root).env("WINDIR", root);
         cmd.env("PATH", std::env::join_paths([parent, system.as_path()])?);
     }
-    #[cfg(unix)] cmd.env("PATH", "/usr/bin:/bin").env("LANG", "C");
+    #[cfg(unix)]
+    cmd.env("PATH", "/usr/bin:/bin").env("LANG", "C");
     Ok(cmd)
 }
 #[cfg(test)]
@@ -24,6 +26,8 @@ mod tests {
         let cmd = command(&exe).unwrap();
         assert_eq!(cmd.get_current_dir(), exe.parent());
         assert!(command(Path::new("qemu-img")).is_err());
-        assert!(!cmd.get_envs().any(|(k, _)| k == "LD_PRELOAD" || k == "QEMU_MODULE_DIR"));
+        assert!(!cmd
+            .get_envs()
+            .any(|(k, _)| k == "LD_PRELOAD" || k == "QEMU_MODULE_DIR"));
     }
 }

@@ -33,9 +33,21 @@ pub struct DiskImage<R>{r:R,pub size:u64,pub sector:u64,pub digest:blake3::Hash,
 impl<R:Read+Seek+Send> DiskImage<R>{
     #[cfg(windows)]
     pub fn get_ref(&self)->&R{&self.r}
-    pub fn open(mut r:R,engine:&crate::engine::Engine)->Result<Self>{
-        let mut header=[0;24];r.read_exact(&mut header)?;ensure!(&header[..8]==MAGIC,"whole-disk DDR v3 required (legacy volume backups cannot boot)");
-        let size=u64::from_le_bytes(header[8..16].try_into()?);let sector=u64::from_le_bytes(header[16..24].try_into()?);
+    pub fn open(r:R,engine:&crate::engine::Engine)->Result<Self>{Self::open_inner(r,engine,false)}
+    pub fn open_volume(r:R,engine:&crate::engine::Engine)->Result<Self>{Self::open_inner(r,engine,true)}
+    fn open_inner(mut r:R,engine:&crate::engine::Engine,volume:bool)->Result<Self>{
+        let (size,sector,header)=if volume {
+            let h=crate::smart::Header::read(&mut r)?;
+            let size=h.size;
+            let mut header=crate::smart::MAGIC2.to_vec();
+            for v in [h.size,h.cluster,h.count,h.map.len() as u64]{header.extend(v.to_le_bytes());}
+            header.extend(&h.map);
+            (size,512u64,header)
+        }else{
+            let mut header=[0;24];r.read_exact(&mut header)?;ensure!(&header[..8]==MAGIC,"whole-disk DDR v3 required (legacy volume backups cannot boot)");
+            let size=u64::from_le_bytes(header[8..16].try_into()?);let sector=u64::from_le_bytes(header[16..24].try_into()?);
+            (size,sector,header.to_vec())
+        };
         ensure!(sector==512 && size>=sector*128 && size%sector==0 && size.div_ceil(BLOCK)<=4_000_000,"invalid disk geometry");
         let mut hash=blake3::Hasher::new();hash.update(&header);let mut index=Vec::new();let mut next=0;let mut done=0;
         let mut progress=crate::engine::Progress::new("Verify disk archive",size);
@@ -47,6 +59,7 @@ impl<R:Read+Seek+Send> DiskImage<R>{
         },|(records,offsets)|Ok((engine.decode(records)?,offsets)),|(blocks,offsets)|{
             index.extend(offsets);for data in blocks{hash.update(&data);done+=data.len() as u64;progress.update(done,"block integrity");}Ok(())
         })?;
+        if volume{for (off,_) in &index{let actual=crate::u64read(&mut r)?;ensure!(actual==*off,"volume index mismatch");hash.update(&actual.to_le_bytes());}}
         let digest=hash.finalize();let mut stored=[0;32];r.read_exact(&mut stored)?;
         ensure!(done==size && digest.as_bytes()==&stored && r.read(&mut [0;1])?==0,"archive digest or length mismatch");
         progress.finish();
@@ -83,6 +96,15 @@ pub fn is_disk(r:&mut (impl Read+Seek))->Result<bool>{let mut b=[0;8];r.read_exa
 #[cfg(test)]
 mod tests{
     use super::*;use std::io::Cursor;
+    #[test]fn volume_index_verified_once(){
+        let engine=crate::engine::Engine::new(3,2).unwrap();
+        let h=crate::smart::Header{size:8*1024*1024,cluster:4096,count:2048,map:vec![0xff;256]};
+        let mut data=vec![0;h.size as usize];data[4194300..4194310].fill(7);
+        let mut archive=Vec::new();crate::smart::write_image(&mut Cursor::new(&data),&mut archive,&h).unwrap();
+        let mut img=DiskImage::open_volume(Cursor::new(&archive),&engine).unwrap();img.seek(SeekFrom::Start(4194298)).unwrap();
+        let mut b=[0;16];img.read_exact(&mut b).unwrap();assert_eq!(&b,&data[4194298..4194314]);
+        let n=archive.len();archive[n-40]^=1;assert!(DiskImage::open_volume(Cursor::new(&archive),&engine).is_err());
+    }
     #[test]fn pending_capture_is_not_restorable(){
         let engine=crate::engine::Engine::new(3,2).unwrap();
         let source=vec![42;128*512];let mut archive=Vec::new();

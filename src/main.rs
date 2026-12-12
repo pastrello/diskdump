@@ -10,6 +10,10 @@ mod clone;
 mod disk_image;
 mod virtual_disk;
 mod cli_help;
+mod nbd_protocol;
+mod stream_nbd;
+#[cfg(target_os="linux")]
+mod native_nbd;
 #[cfg(any(windows, test))]
 mod win_storage;
 use anyhow::{ensure, Context, Result};
@@ -53,7 +57,7 @@ Virtual output requires qemu-img and temporary sparse RAW staging. See help qemu
     /// List disks and their basic identity/state
     List,
     /// Export a verified DDR v2 volume or v3 disk to VHD/VHDX
-    #[command(after_help="Examples:\n  diskdump export backup.ddr backup.vhdx\n  diskdump export backup.ddr azure.vhd --fixed\nDDR v2 exports a data-only NTFS partition, not a bootable system.\nRequires qemu-img and space for sparse staging plus final image. See help qemu.")]
+    #[command(after_help="Examples:\n  diskdump export backup.ddr backup.vhdx\n  diskdump export backup.ddr azure.vhd --fixed\nDDR v2 exports a data-only NTFS partition, not a bootable system.\nRequires qemu-img. Default: stream verified DDR directly, no RAW file. Use --staging-dir or --keep-raw for legacy staging. See help qemu.")]
     Export {
         /// Input DDR v2/v3 archive
         image:PathBuf,
@@ -61,25 +65,38 @@ Virtual output requires qemu-img and temporary sparse RAW staging. See help qemu
         destination:PathBuf,
         /// Fixed virtual capacity (VHD always fixed, VHDX optional)
         #[arg(long)] fixed:bool,
+        /// Opt into legacy RAW staging in this existing directory
+        #[arg(long)] staging_dir:Option<PathBuf>,
+        /// Opt into legacy staging; retain completed RAW on failure (plaintext)
+        #[arg(long)] keep_raw:bool,
         /// Archive verification workers (0=auto; 1-16)
         #[arg(long,default_value_t=0)] threads:usize
     },
-    /// Mount a virtual image read-only (Windows)
+    /// Mount a virtual image read-only (Windows), or serve DDR via NBD (Linux)
     #[command(after_help=r#"Examples (elevated PowerShell):
   diskdump mount E:\windows.vhdx --readonly
   diskdump mount E:\backup.ddr --readonly --output E:\inspect.vhdx
   diskdump unmount E:\inspect.vhdx
 DDR conversion requires qemu-img; native VHD/VHDX mounting does not.
+Windows assigns eligible drive letters by default; use --no-drive-letter for inspection.
+Linux direct DDR: diskdump mount backup.ddr --readonly --socket-dir /tmp/ddr-session
+Connect nbd-client from another terminal; disconnect before stopping. No QEMU needed.
 If Windows reports a duplicate disk ID, use an isolated VM; never force online."#)]
     Mount {
-        /// VHD/VHDX file, or DDR v2/v3 with --output
+        /// VHD/VHDX file, DDR v2/v3 with --output, or Linux DDR with --socket-dir
         image:PathBuf,
         /// Explicitly request read-only attachment (required)
         #[arg(long)] readonly:bool,
-        /// Do not automatically assign drive letters
+        /// Suppress automatic drive letters for inspection (default: assign eligible letters)
         #[arg(long)] no_drive_letter:bool,
         /// New VHD/VHDX file for DDR conversion; retained after unmount
         #[arg(long)] output:Option<PathBuf>,
+        /// Linux only: create a new private directory for foreground read-only NBD
+        #[arg(long,conflicts_with_all=["output","no_drive_letter"])] socket_dir:Option<PathBuf>,
+        /// Opt into legacy RAW staging in this directory (with --output)
+        #[arg(long,requires="output")] staging_dir:Option<PathBuf>,
+        /// Retain completed RAW if conversion fails (contains unencrypted data)
+        #[arg(long,requires="output")] keep_raw:bool,
         /// DDR verification workers (0=auto; 1-16)
         #[arg(long,default_value_t=0)] threads:usize
     },
@@ -242,11 +259,15 @@ fn main() -> Result<()> {
     match Cli::parse().cmd {
         Command::List => list_disks(),
         Command::Qemu{check}=>{if check{virtual_disk::check_qemu()}else{println!("{}",cli_help::QEMU_GUIDE);Ok(())}},
-        Command::Export{image,destination,fixed,threads}=>virtual_disk::export(&image,&destination,fixed,&engine::Engine::new(3,threads)?),
-        Command::Mount{image,readonly,no_drive_letter,output,threads}=>{
+        Command::Export{image,destination,fixed,threads,staging_dir,keep_raw}=>virtual_disk::export_with_options(&image,&destination,fixed,&engine::Engine::new(3,threads)?,staging_dir.as_deref(),keep_raw),
+        Command::Mount{image,readonly,no_drive_letter,output,socket_dir,threads,staging_dir,keep_raw}=>{
             ensure!(readonly,"only --readonly mount is supported");
-            #[cfg(not(windows))] {let _=(image,no_drive_letter,output,threads);anyhow::bail!("native mount requires Windows");}
-            #[cfg(windows)] {if let Some(dest)=output{ensure!(virtual_disk::Format::from_path(&image).is_none(),"--output is for DDR archives");virtual_disk::export(&image,&dest,false,&engine::Engine::new(3,threads)?)?;virtual_disk::mount(&dest,readonly,no_drive_letter)}else{virtual_disk::mount(&image,readonly,no_drive_letter)}}
+            if let Some(dir)=socket_dir{
+                #[cfg(target_os="linux")] {return native_nbd::serve(&image,&dir,threads);}
+                #[cfg(not(target_os="linux"))] {let _=dir;anyhow::bail!("direct DDR NBD mount currently Linux only; on Windows use --output inspect.vhdx");}
+            }
+            #[cfg(not(windows))] {let _=(image,no_drive_letter,output,threads,staging_dir,keep_raw);anyhow::bail!("native mount requires Windows");}
+            #[cfg(windows)] {if let Some(dest)=output{ensure!(virtual_disk::Format::from_path(&image).is_none(),"--output is for DDR archives");virtual_disk::export_with_options(&image,&dest,false,&engine::Engine::new(3,threads)?,staging_dir.as_deref(),keep_raw)?;virtual_disk::mount(&dest,readonly,no_drive_letter)}else{virtual_disk::mount(&image,readonly,no_drive_letter)}}
         },
         Command::Unmount{image}=>virtual_disk::unmount(&image),
         Command::Clone{source,target,dry_run,offline,online,overwrite,prepare_target,smart,resize,confirm}=>clone::run(&source,&target,dry_run,offline,confirm.as_deref(),online,overwrite,prepare_target,smart,resize),
