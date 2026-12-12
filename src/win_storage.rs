@@ -248,6 +248,47 @@ mod native {
 
     // Configured crash dump paths need not exist yet. Resolve the nearest existing
     // parent through its handle; access errors are never treated as missing paths.
+    fn listed_pagefile(root: &Path) -> Result<()> {
+        use std::os::windows::fs::MetadataExt;
+        let mut found = false;
+        for entry in std::fs::read_dir(root).context("enumerate paging volume root")? {
+            let entry = entry?;
+            if entry.file_name().eq_ignore_ascii_case("pagefile.sys") {
+                // Windows DirEntry metadata comes from the directory enumeration.
+                let meta = entry.metadata()?;
+                ensure!(
+                    !found && meta.is_file() && meta.file_attributes() & 0x400 == 0,
+                    "ambiguous paging file entry"
+                );
+                found = true;
+            }
+        }
+        ensure!(found, "locked paging file missing from root listing");
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn locked_paging_entry_requires_regular_file() {
+        let root = std::env::temp_dir().join(format!("dd-paging-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("PAGEFILE.SYS");
+        assert!(listed_pagefile(&root).is_err());
+        let locked = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        listed_pagefile(&root).unwrap();
+        drop(locked);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(listed_pagefile(&root).is_err());
+        std::fs::remove_dir(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
     pub fn dependency_disk(path: &Path) -> Result<u32> {
         ensure!(path.is_absolute(), "dependency path must be absolute");
         // An active paging file may deny even a zero-access open. For an
@@ -264,7 +305,9 @@ mod native {
             if attrs == u32::MAX {
                 let error = std::io::Error::last_os_error();
                 // A configured next-boot file may not yet exist.
-                if error.raw_os_error() != Some(2) {
+                if error.raw_os_error() == Some(32) {
+                    listed_pagefile(path.parent().context("missing pagefile root")?)?;
+                } else if error.raw_os_error() != Some(2) {
                     return Err(error).with_context(|| format!("inspect {}", path.display()));
                 }
             } else {
