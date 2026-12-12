@@ -1,3 +1,5 @@
+mod image_guard;
+mod qemu_command;
 mod system_command;
 mod analysis;
 mod vss;

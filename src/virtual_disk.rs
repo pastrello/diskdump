@@ -1,6 +1,6 @@
 //! File-only virtual disk export. Never attach an output during capture.
 use anyhow::{ensure,Context,Result};
-use std::{fs::{self,File,OpenOptions},io::{Read,Write,Seek,SeekFrom,BufReader},path::{Path,PathBuf},process::Command};
+use std::{fs::{self,File,OpenOptions},io::{Read,Write,Seek,SeekFrom,BufReader},path::{Path,PathBuf}};
 const MIB:u64=1024*1024;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Format{Vhd,Vhdx}
@@ -26,7 +26,7 @@ fn qemu()->Result<PathBuf>{
             .filter(|p|p.is_absolute()).map(|p|p.join(name)).find(|p|p.is_file()).context(crate::cli_help::QEMU_HINT)?
     };
     let exe=exe.canonicalize().with_context(||format!("Cannot resolve qemu-img at {}. Check DISKDUMP_QEMU_IMG or run diskdump help qemu.",exe.display()))?;ensure!(exe.is_file(),"qemu-img path is not a file. Run diskdump help qemu.");
-    let status=Command::new(&exe).arg("--version").status().with_context(||format!("Cannot launch {}. Check runtime DLLs/dependencies; run diskdump help qemu.",exe.display()))?;ensure!(status.success(),"qemu-img version check failed; run diskdump help qemu");Ok(exe)
+    let status=crate::qemu_command::command(&exe)?.arg("--version").status().with_context(||format!("Cannot launch {}. Check runtime DLLs/dependencies; run diskdump help qemu.",exe.display()))?;ensure!(status.success(),"qemu-img version check failed; run diskdump help qemu");Ok(exe)
 }
 pub fn check_qemu()->Result<()>{let exe=qemu()?;println!("Resolved qemu-img: {}\nQEMU check: PASS",exe.display());Ok(())}
 fn new_file(p:&Path)->Result<File>{
@@ -58,7 +58,7 @@ fn virtual_size(json:&str)->Result<u64>{
     ensure!(rest[n..].trim_start().starts_with([',','}']),"invalid virtual-size terminator");Ok(rest[..n].parse()?)
 }
 fn check_size(exe:&Path,p:&Path,format:Format,size:u64)->Result<()>{
-    let o=Command::new(exe).args(["info","--output=json","-f",format.driver()]).arg(p).output()?;
+    let o=crate::qemu_command::command(exe)?.args(["info","--output=json","-f",format.driver()]).arg(p).output()?;
     ensure!(o.status.success(),"qemu-img info failed: {}",String::from_utf8_lossy(&o.stderr));
     ensure!(virtual_size(std::str::from_utf8(&o.stdout)?)?==size,"virtual size differs");
     if format==Format::Vhd{ensure!(fs::metadata(p)?.len()==size+512,"fixed VHD file length must equal logical size + 512");}
@@ -79,17 +79,18 @@ pub fn produce(dest:&Path,fixed:bool,capture:impl FnOnce(&Path)->Result<u64>)->R
     let size=capture(&raw)?;format.validate(size)?;
     ensure!(fs::metadata(&raw)?.len()==size,"staged RAW length mismatch");
     #[cfg(windows)] ensure!(crate::win_storage::path_disk(&raw)?==stage_guard.disk,"staged RAW disk mismatch");
-    let mut src=File::open(&raw)?;crate::clone::layout(&mut src,size,size,512)?;drop(src);
-    let status=Command::new(&exe).args(["convert","-p","-f","raw","-O",format.driver(),"-o",format.options(fixed)]).arg(&raw).arg(&tmp).status()?;
+    let mut src=crate::image_guard::open(&raw,false)?;crate::clone::layout(&mut src,size,size,512)?;
+    let status=crate::qemu_command::command(&exe)?.args(["convert","-p","-f","raw","-O",format.driver(),"-o",format.options(fixed)]).arg(&raw).arg(&tmp).status()?;
     ensure!(status.success(),"qemu-img convert failed");
+    let result=crate::image_guard::open(&tmp,true)?;
     check_size(&exe,&tmp,format,size)?;
-    let status=Command::new(&exe).args(["compare","-p","-f","raw","-F",format.driver()]).arg(&raw).arg(&tmp).status()?;
+    let status=crate::qemu_command::command(&exe)?.args(["compare","-p","-f","raw","-F",format.driver()]).arg(&raw).arg(&tmp).status()?;
     ensure!(status.success(),"virtual disk content comparison failed");
-    let result=OpenOptions::new().read(true).write(true).open(&tmp)?;
+
     #[cfg(windows)] ensure!(crate::win_storage::file_disk(&result)?==stage_guard.disk,"virtual disk output ownership mismatch");
-    result.sync_all()?;drop(result);
+    result.sync_all()?;
     // Destination must not exist even if another process created it meanwhile.
-    fs::hard_link(&tmp,&dest).context("publish verified image without replacing an existing file (requires hard-link support)")?;
+    crate::image_guard::publish(&result,&tmp,&dest).context("publish verified image without replacing an existing file (requires hard-link support)")?;
     println!("Virtual disk verified: {} ({size} logical bytes)",dest.display());Ok(())
 }
 pub fn capture_raw(r:&mut impl Read,size:u64,path:&Path)->Result<()>{
