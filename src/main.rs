@@ -1,3 +1,4 @@
+mod system_command;
 mod analysis;
 mod vss;
 mod smart;
@@ -181,7 +182,7 @@ fn list_disks() -> Result<()> {
     }
     #[cfg(windows)]
     {
-        let status=std::process::Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command","Get-Disk | Format-Table Number,FriendlyName,SerialNumber,Size,IsOffline,IsBoot,IsSystem"]).status()?;
+        let status=crate::system_command::command("powershell.exe")?.args(["-NoProfile","-NonInteractive","-Command","Get-Disk | Format-Table Number,FriendlyName,SerialNumber,Size,IsOffline,IsBoot,IsSystem"]).status()?;
         ensure!(status.success(),"Get-Disk failed");
     }
     #[cfg(not(any(target_os="linux",windows)))]
@@ -267,7 +268,7 @@ fn disk_number(s:&str)->Result<u32> {
 #[cfg(windows)]
 fn ps(script:&str)->Result<String>{
     let script=format!("[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); {}",script);
-    let o=std::process::Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",&script]).output()?;
+    let o=crate::system_command::command("powershell.exe")?.args(["-NoProfile","-NonInteractive","-Command",&script]).output()?;
     ensure!(o.status.success(),"PowerShell failed: {}",String::from_utf8_lossy(&o.stderr));
     Ok(String::from_utf8(o.stdout)?.trim().to_string())
 }
