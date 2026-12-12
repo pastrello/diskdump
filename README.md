@@ -1,4 +1,7 @@
 # DiskDump 0.4.2 (experimental)
+
+**2026-12-12 status:** feature frozen, functional lab approval reported; CI Windows 36/36, Linux 31/31, Full QEMU 11.1.4 passed. Not a production release. See [release review gate](docs/RELEASE-042.md) and [active roadmap](ROADMAP.md#approved-active-roadmap--2026-12-12-supersedes-prior-sequencing). Historical notes below must not supersede this status.
+
 Portable Rust disk imaging, cloning and recovery tool. Experimental; not for production. Regular-file backup/restore on Windows and Linux; Windows lab-only offline and VSS online clone, whole-disk DDR v3 backup/restore for the restricted GPT system layout described below. Physical writes require explicit confirmation and a disposable offline target. Do not change production disk flags. A privileged concurrent change remains outside the consistency guarantee.
 
 **Recovery audit branch:** DDR v3 finalization now waits for post-capture EFI/GPT checks and VSS cleanup; failed captures before that point lack the required digest. Smart reads preserve every cluster intersecting the last MiB. See [audit findings and unresolved safety gaps](docs/RECOVERY-AUDIT.md) and [lab protocol](docs/LAB-TESTS.md). Synthetic recovery passed on Windows/Linux. The operator reports DDR v3 restore and isolated boot with only the restored disk in another XCP-ng VM, using the earlier 0.4.0 executable (SHA256 recorded in the lab notes). Capture/readback logs and lab validation of this corrected branch remain pending. The executable version stays 0.4.0: identify test binaries by commit and SHA256.
