@@ -1,6 +1,6 @@
 # DiskDump — project state / Codex handoff
 
-Updated 2026-12-12. Current candidate: 0.4.2 (feature-frozen, operator functional approval). Active consolidation branch: feat/portable-native-mount; stacked draft PRs #1–#3. Read the final freeze section and docs/RELEASE-042.md first; earlier sections are historical evidence. No merge/tag or production release.
+Updated 2026-12-12. PRs #1, #2 and #3 merged in order. The 0.4.2 Lite draft targets cc0ddb0. See docs/RELEASE-042.md and Issue #4 for current evidence. Older freeze and pending-test notes below are historical. The project license is unspecified. Full redistribution remains on hold.
 
 ## Product and architecture
 
