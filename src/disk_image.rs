@@ -2,7 +2,14 @@ use anyhow::{ensure,Context,Result};
 use std::io::{Read,Write,Seek,SeekFrom};
 pub const MAGIC:&[u8;8]=b"DDR00003";
 const BLOCK:u64=4*1024*1024;
+#[cfg(test)]
 pub fn write(r:&mut (impl Read+Send),w:&mut impl Write,size:u64,sector:u64,engine:&crate::engine::Engine)->Result<()>{
+    let digest=write_pending(r,w,size,sector,engine)?;
+    w.write_all(digest.as_bytes())?;w.flush()?;Ok(())
+}
+// Deliberately omit the commit digest until capture consistency and VSS cleanup
+// have succeeded. An interrupted/failed capture must fail every DDR v3 reader.
+pub fn write_pending(r:&mut (impl Read+Send),w:&mut impl Write,size:u64,sector:u64,engine:&crate::engine::Engine)->Result<blake3::Hash>{
     ensure!(sector==512 && size%sector==0 && size.div_ceil(BLOCK)<=4_000_000,"unsupported disk geometry");
     let mut header=MAGIC.to_vec();header.extend(size.to_le_bytes());header.extend(sector.to_le_bytes());
     w.write_all(&header)?;
@@ -18,12 +25,14 @@ pub fn write(r:&mut (impl Read+Send),w:&mut impl Write,size:u64,sector:u64,engin
             hash.update(&data);done+=data.len() as u64;progress.update(done,"whole disk");
         }Ok(())
     })?;
-    ensure!(done==size,"incomplete capture");w.write_all(hash.finalize().as_bytes())?;w.flush()?;progress.finish();Ok(())
+    ensure!(done==size,"incomplete capture");w.flush()?;progress.finish();Ok(hash.finalize())
 }
 // Construction verifies the entire archive, records validated block offsets, and
 // retains the same handle. Every subsequent block access checks its original digest.
 pub struct DiskImage<R>{r:R,pub size:u64,pub sector:u64,pub digest:blake3::Hash,index:Vec<(u64,[u8;32])>,pos:u64,cache:Vec<u8>,cached:u64}
 impl<R:Read+Seek+Send> DiskImage<R>{
+    #[cfg(windows)]
+    pub fn get_ref(&self)->&R{&self.r}
     pub fn open(mut r:R,engine:&crate::engine::Engine)->Result<Self>{
         let mut header=[0;24];r.read_exact(&mut header)?;ensure!(&header[..8]==MAGIC,"whole-disk DDR v3 required (legacy volume backups cannot boot)");
         let size=u64::from_le_bytes(header[8..16].try_into()?);let sector=u64::from_le_bytes(header[16..24].try_into()?);
@@ -74,6 +83,27 @@ pub fn is_disk(r:&mut (impl Read+Seek))->Result<bool>{let mut b=[0;8];r.read_exa
 #[cfg(test)]
 mod tests{
     use super::*;use std::io::Cursor;
+    #[test]fn pending_capture_is_not_restorable(){
+        let engine=crate::engine::Engine::new(3,2).unwrap();
+        let source=vec![42;128*512];let mut archive=Vec::new();
+        let digest=write_pending(&mut Cursor::new(&source),&mut archive,source.len() as u64,512,&engine).unwrap();
+        // Post-capture consistency or cleanup failure returns without this digest.
+        assert!(DiskImage::open(Cursor::new(&archive),&engine).is_err());
+        archive.extend(digest.as_bytes());
+        assert!(DiskImage::open(Cursor::new(&archive),&engine).is_ok());
+        archive.push(0);
+        assert!(DiskImage::open(Cursor::new(&archive),&engine).is_err());
+    }
+    #[test]fn truncated_and_oversized_records_are_rejected(){
+        let engine=crate::engine::Engine::new(3,1).unwrap();
+        let source=vec![42;128*512];let mut archive=Vec::new();
+        write(&mut Cursor::new(&source),&mut archive,source.len() as u64,512,&engine).unwrap();
+        for end in [0,8,23,24,28,59,archive.len()-1]{
+            assert!(DiskImage::open(Cursor::new(&archive[..end]),&engine).is_err());
+        }
+        archive[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(DiskImage::open(Cursor::new(&archive),&engine).is_err());
+    }
     #[test]fn roundtrip_and_corruption(){
         let mut original=vec![0;5*1024*1024];original[4194300..4194310].fill(7);
         let engine=crate::engine::Engine::new(3,2).unwrap();let mut archive=Vec::new();

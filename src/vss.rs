@@ -15,7 +15,7 @@ pub fn run(action:Action)->Result<()> {
 mod win {
     use super::*;
     use anyhow::{ensure,Context};
-    use std::process::Command;
+
     fn guid(s:&str)->bool {
         let b=s.as_bytes();
         b.len()==38 && b[0]==b'{' && b[37]==b'}' &&
@@ -27,11 +27,13 @@ mod win {
     }
     fn check()->Result<()> {
         println!("{}",crate::ps("$ErrorActionPreference='Stop'; Get-Service VSS,swprv | Format-Table Name,Status,StartType")?);
-        for arg in ["writers","providers","shadowstorage"] {
+        for arg in ["writers","providers"] {
             println!("--- VSS {arg} ---");
-            let status=Command::new("vssadmin.exe").args(["list",arg]).status()?;
+            let status=crate::system_command::command("vssadmin.exe")?.args(["list",arg]).status()?;
             ensure!(status.success(),"vssadmin list {arg} failed: {status}");
         }
+        println!("--- VSS shadowstorage ---");
+        println!("{}",crate::ps(include_str!("windows_shadowstorage.ps1"))?);
         println!("Review writer status manually; this check does not certify application consistency.");
         Ok(())
     }

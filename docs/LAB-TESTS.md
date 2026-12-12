@@ -3,6 +3,10 @@
 No live VM connection has been configured by this handoff. The operator must provide access through an approved mechanism and identify exact disposable machines/disks. Never put secrets, tokens, machine credentials or production data in this repository. Cloud Codex environment and local Codex with Windows access are distinct: CI can compile Windows, but VSS/raw-disk/boot validation needs an actual Windows VM.
 
 ## Read-only first
+
+The 2026-12-08 review and unresolved safety findings are in [RECOVERY-AUDIT.md](RECOVERY-AUDIT.md). Use the reviewed branch binary and record its commit and SHA256, since the version string remains 0.4.0. An optional inventory helper is `scripts/lab-inventory.ps1 -DiskDump C:\lab\diskdump.exe`; it only queries information and prints it. Run it inside the designated VM, never assume the development host is the lab. Keep output outside Git unless carefully redacted.
+
+Before capture/restore, inspect pagefiles, crash/dedicated dump paths and VSS storage associations, including folder mount points. The current application does not fully enforce these dependency checks. Use an ordinary local archive path without reparse points, mounted folders or SUBST. Do not hotplug or reconfigure storage during testing. Unknown ownership/dependencies block the test.
 Elevated PowerShell in disposable Windows XCP-ng VM:
 ```powershell
 .\diskdump.exe --version
@@ -14,6 +18,10 @@ Get-Partition | Format-Table DiskNumber,PartitionNumber,DriveLetter,Type,Offset,
 Record output; identify system disk, separate archive disk, and disposable restore target in both Windows and hypervisor. Example numbers disk0 and disk3 are historical only. E: is an example archive volume on a separate disk, never assume it is correct. Check free space and VSS storage before capture. No automatic state changes in inventory.
 
 ## DDR v3 acceptance (0.4.0)
+
+Use two phases: (A) authorized VSS capture with logs and successful cleanup; (B) recovery in a disposable helper Windows VM with only its own OS disk, the archive disk and a blank disposable target. The original guest disk must be absent from phase B, proving archive independence. Record the helper OS disk as protected. Repeat with a second authorized larger target after equal-size recovery passes. Every destructive run requires a fresh inventory and token matching that exact VM/target.
+
+Authorization record (fill actual values, never infer from examples): VM/hypervisor identifier; target disk number plus persistent ID, size and hypervisor disk UUID; backup file path and hosting disk identity; exact operation (offlining if needed and full overwrite); dry-run token; confirmation that the target is disposable, has no required dependencies/data, and the original is detached from recovery/boot. Snapshot creation requires its own explicit consent before phase A. No authorization is requested for unspecified disks.
 After explicit authorization for snapshot creation, use a new filename:
 ```powershell
 .\diskdump.exe dump disk0 E:\windows-full-v040.ddr --online --smart --level 3 --threads 8
@@ -37,3 +45,47 @@ Use exact token from matching dry run, not a literal placeholder. Destination sh
 
 ## Evidence template
 Commit / version / CI run / OS and hypervisor / source and target sizes and IDs (redact externally) / commands / capture or restore result / VSS cleanup / partition layout / readback / boot / representative hashes / limitations. Distinguish observed results from proposed tests. Never mark a test passed based only on implementation or CI.
+
+## Operator report: DDR v3 recovery and boot — 2026-12-08
+
+The operator confirmed successful execution of this sequence in the XCP-ng Windows lab (command transcript supplied in chat, not raw output):
+```powershell
+.\diskdump.exe dump disk0 E:\windows-full-v040.ddr --online --smart --level 3 --threads 8
+.\diskdump.exe verify E:\windows-full-v040.ddr --threads 8
+.\diskdump.exe restore E:\windows-full-v040.ddr disk3 --overwrite --prepare-target --dry-run
+.\diskdump.exe restore E:\windows-full-v040.ddr disk3 --overwrite --prepare-target --confirm TOKEN
+```
+TOKEN is the placeholder in the reported sequence; its actual value was not supplied. The operator reports that the restored disk was attached to another VM and booted successfully. This is archive-based recovery, not a direct clone. Record as operator-reported success, not independently inspected logs or agent-executed validation.
+
+The operator described these as tests inherited from the earlier ChatGPT session. Exact binary SHA256/commit is unconfirmed; do not attribute this result to corrected commit 7a0eead. Pending: inventory, disk sizes/IDs, capture/cleanup/readback logs, confirmation that the original disk was absent from the boot VM and whether it was absent during restore, representative file hashes and filesystem checks. The report does not close the audit safety findings or validate smaller targets. No new destructive operation is authorized by this report.
+
+## Inventory and isolation clarification — 2026-12-08
+
+Operator confirmed the boot VM had only the restored disk, without the original, and that the tested executable was the earlier 0.4.0 build (not the corrected branch package). The destination was removed before the supplied inventory; its absence is expected and its former number disk3 must not be reused as a current identity.
+
+Reviewed local target/inventory.txt, collected 2026-12-08 14:15:33 UTC. Raw machine/volume identifiers remain outside Git. Inventory binary SHA256: d9f5aef7c41706f77eef556775093c4adaa1ea256364fa8b8f41c71d2305b051. Exact source commit remains unknown.
+
+- Xen HVM guest; disk0 is the running GPT system disk, 80 GiB, logical/physical sectors 512/512. Three partitions: 100 MiB EFI FAT32, 16 MiB MSR, NTFS C: (85,774,565,376 partition bytes).
+- E: is NTFS on disk1, a separate 100 GiB disk; approximately 53.77 GiB free at inventory time. F: is NTFS on disk2, another 100 GiB disk. Neither is identified or authorized as a future restore target.
+- C: has approximately 4.77 GiB free at inventory time. Pagefile and configured dump/minidump paths are on C:; no dedicated dump path was reported. This is post-test state, not proof of capture-time conditions.
+- Listed VSS writers report stable/no errors. No shadow-storage association was returned. `vssadmin list shadowstorage` exited 1 with the localized message that no matching items were found; DiskDump propagated it and the inventory script stopped at `vss check`. Thus disk/partition/volume inventory is useful, but the inventory command did not complete successfully. This alone does not show a backup failure, establish snapshot cleanup or prove a provider malfunction. Review diagnostic handling of empty shadow-storage results without weakening capture error handling.
+
+Evidence now supports operator-reported DDR restore and isolated boot using the earlier executable. Remaining: capture/cleanup/readback logs, original-disk absence during the restore phase (distinct from boot), restored disk capacity/identity, representative file/filesystem checks, and laboratory validation of the corrected branch. Boot success does not close known failure-path safety defects.
+
+## Second operator test report and new safety build
+
+After inventory confirmed executable 7a0eead (SHA256 6e30116638b598935fd8ef08e7fb9eb67044e72f7ffd102ac54257112fedd66a), the operator reported tests and boot OK. Guidance was to create F:\windows-full-v040-fixed.ddr; an intervening proposed restore referenced E:\windows-full-v040.ddr and was corrected. The final actual path, logs and isolation details for this second run were not supplied. Do not silently equate the report with a provenance-confirmed validation of the new capture path. Earlier isolated boot with the old executable remains explicitly confirmed.
+
+The subsequent consolidation build adds serial/volume-handle/dependency guards and empty-shadowstorage handling. First validate `vss check`, inventory and a restore dry-run with this build; these require no new snapshot or target write. Serial/volume/dependency queries may fail closed on unsupported providers. Record errors verbatim rather than bypassing checks. Existing success from earlier binaries does not validate these new guards. Destructive reruns still need separately recorded exact authorization and fresh token.
+
+### Confirmed corrected recovery and safety CI
+
+Operator explicitly confirmed F:\windows-full-v040-fixed.ddr was created with the corrected executable and restored, then booted with only the restored disk. This resolves the earlier second-run archive/isolation ambiguity. Capture/readback logs and representative filesystem/file checks still have not been supplied. The corrected recovery report concerns 7a0eead, not the new native safety build 0914413.
+
+Safety build 0914413 passed CI https://github.com/pastrello/diskdump/actions/runs/48200301103 on Windows/Linux, with release builds/artifacts. New native queries still need provider validation via read-only inventory/dry-run. Local package target/diskdump-0.4.0-0914413-windows-lab.zip; executable SHA256 157e25023769ba687318d1d1f908ee28a2125de1562f5c97ff915ca9ce633d30.
+
+## Safety-build inventory completed — 2026-12-08 local time
+
+Reviewed operator-supplied inventory collected at 2026-12-09 02:14:15 UTC (2026-12-08 23:14:15 America/Sao_Paulo). Executable SHA256 matches safety build 0914413: 157e25023769ba687318d1d1f908ee28a2125de1562f5c97ff915ca9ce633d30. Script reached its normal completion messages. VSS writers listed stable/no errors; shadowstorage returned a successful empty CIM query. This validates the empty-shadowstorage diagnostic fix in the lab, not snapshot capture or native clone/restore gates.
+
+Only disk0 (80 GiB system), disk1 (100 GiB, E:) and disk2 (100 GiB, F:) are present. Previous disk3 restore target is absent; no substitute target inferred. F: reports 107,170,430,976 free of 107,355,303,936 bytes, so do not assume the prior new backup remains there; inventory does not list files. Before restore dry-run, obtain inventory after a disposable target is reattached and confirm the actual retained archive path. No new disk write/snapshot authorized or performed by this review. Raw VM/disk/volume identifiers remain outside Git.
