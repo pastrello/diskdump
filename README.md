@@ -1,6 +1,6 @@
 # DiskDump 0.4.2 (experimental)
 
-**2026-12-12 status:** feature frozen, functional lab approval reported; CI Windows 36/36, Linux 31/31, Full QEMU 11.1.4 passed. Not a production release. See [release review gate](docs/RELEASE-042.md) and [active roadmap](ROADMAP.md#approved-active-roadmap--2026-12-12-supersedes-prior-sequencing). Historical notes below must not supersede this status.
+**2026-12-12** Integrated 0.4.2 at cc0ddb0. Windows 41/41 and Linux 34/34 passed. Windows provider dry-run passed without writes. Lite is a draft. Full is for laboratory evaluation only. See [release record](docs/RELEASE-042.md) and [active roadmap](ROADMAP.md#approved-active-roadmap--2026-12-12-supersedes-prior-sequencing). Older status notes below are historical.
 
 Portable Rust disk imaging, cloning and recovery tool. Experimental; not for production. Regular-file backup/restore on Windows and Linux; Windows lab-only offline and VSS online clone, whole-disk DDR v3 backup/restore for the restricted GPT system layout described below. Physical writes require explicit confirmation and a disposable offline target. Do not change production disk flags. A privileged concurrent change remains outside the consistency guarantee.
 

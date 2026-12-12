@@ -35,3 +35,16 @@ Verified candidate 322d187e60d198dc7c96f0e50050badbc774539f. [CI 49008289989](ht
 ## 0.4.2 native provider dry-run, candidate 8bc24f0
 
 Operator supplied restore-pagefile2.txt and exit code 0 after testing the pagefile2 build. The log confirms full verification of an 80 GiB DDR in 3m40s, three GPT partitions and disk2 matching the prior inventory (120 GiB, GPT, 512/512, online, neither boot nor system). Final message "DRY RUN: no disk writes". This resolves the reproduced pagefile provider blocker for this VM. The requested archive was E:\windows-full-v040-fixed-02.ddr. The transcript does not independently record the executable hash or archive path. No offline transition, write, readback or boot tested in this run. No overwrite approved. [CI](https://github.com/pastrello/diskdump/actions/runs/49011080568) and [Full Portable](https://github.com/pastrello/diskdump/actions/runs/49011080577) passed for 8bc24f0. Full redistribution review remains open.
+
+## Integrated release record (supersedes freeze status)
+
+PRs #1, #2 and #3 merged in order with ancestry preserved. Integrated cc0ddb06cece0ae47cf5bb19d2b24489d091e399 has the same tree as reviewed 0deab83. [CI](https://github.com/pastrello/diskdump/actions/runs/49012330037) passed Windows 41/41 and Linux 34/34. [Full](https://github.com/pastrello/diskdump/actions/runs/49012340966) passed with QEMU 11.1.4, sector comparisons, packaging and source upload.
+
+The private Lite draft targets this commit. Uploaded SHA-256 values checked against downloaded files and both CI manifests.
+
+- Linux x86_64 tar.gz 7fe14fd96b1218812eea9932ed298603fff976e7a28f62f531776c4baa0a4ade
+- Windows x86_64 zip 174eb47e08e50c9fb6414684bc23edee5cb53800d18b8807690146ff64f65b5b
+- Third-party notices for 51 Cargo dependencies across both targets 1e80b61bca3b691f185784b995843b7aa071cf560a1a1beddcf645a3b5d59016
+
+No public release or license selected. The maintainer must select DiskDump's own license for open-source distribution. Full stays separate pending resolution of the component notice and source provenance findings above. See https://www.qemu.org/docs/master/about/license.html.
+Downloaded the integrated Full ZIP and all 27 source archives. All matched the supplied SHA-256 manifests. VERSION.txt identified cc0ddb0. These checks establish consistency with the CI output only.
