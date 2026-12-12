@@ -38,6 +38,7 @@ pub fn serve(path:&Path,dir:&Path,threads:usize)->Result<()>{
     println!("Verified DDR; read-only NBD socket: {}",owned.socket.display());
     println!("{} bytes. Connect a single local NBD client; disconnect before stopping.",size);
     let (mut client,_)=listener.accept()?;
+    drop(listener);
     client.set_write_timeout(Some(std::time::Duration::from_secs(60)))?;
     // Idle mounted filesystems may legitimately make no requests for hours.
     session(&mut client,&mut image,size)?;

@@ -1,6 +1,6 @@
 //! File-only virtual disk export. Never attach an output during capture.
 use anyhow::{ensure,Context,Result};
-use std::{fs::{self,File,OpenOptions},io::{Read,Write,Seek,SeekFrom,BufReader},path::{Path,PathBuf},process::Command};
+use std::{fs::{self,File,OpenOptions},io::{Read,Write,Seek,SeekFrom,BufReader},path::{Path,PathBuf}};
 const MIB:u64=1024*1024;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Format{Vhd,Vhdx}
@@ -33,7 +33,7 @@ fn qemu()->Result<PathBuf>{
         candidates.into_iter().find(|p|p.is_file()).context(crate::cli_help::QEMU_HINT)?
     };
     let exe=exe.canonicalize().with_context(||format!("Cannot resolve qemu-img at {}. Check DISKDUMP_QEMU_IMG or run diskdump help qemu.",exe.display()))?;ensure!(exe.is_file(),"qemu-img path is not a file. Run diskdump help qemu.");
-    let status=Command::new(&exe).arg("--version").status().with_context(||format!("Cannot launch {}. Check runtime DLLs/dependencies; run diskdump help qemu.",exe.display()))?;ensure!(status.success(),"qemu-img version check failed; run diskdump help qemu");Ok(exe)
+    let status=crate::qemu_command::command(&exe)?.arg("--version").status().with_context(||format!("Cannot launch {}. Check runtime DLLs/dependencies; run diskdump help qemu.",exe.display()))?;ensure!(status.success(),"qemu-img version check failed; run diskdump help qemu");Ok(exe)
 }
 pub fn check_qemu()->Result<()>{let exe=qemu()?;println!("Resolved qemu-img: {}\nQEMU check: PASS",exe.display());Ok(())}
 fn new_file(p:&Path)->Result<File>{
@@ -89,7 +89,7 @@ fn virtual_size(json:&str)->Result<u64>{
     Ok(size)
 }
 fn check_size(exe:&Path,p:&Path,format:Format,size:u64)->Result<()>{
-    let o=Command::new(exe).args(["info","--output=json","-f",format.driver()]).arg(p).output()?;
+    let o=crate::qemu_command::command(exe)?.args(["info","--output=json","-f",format.driver()]).arg(p).output()?;
     ensure!(o.status.success(),"qemu-img info failed: {}",String::from_utf8_lossy(&o.stderr));
     ensure!(virtual_size(std::str::from_utf8(&o.stdout)?)?==size,"virtual size differs");
     if format==Format::Vhd{ensure!(fs::metadata(p)?.len()==size+512,"fixed VHD file length must equal logical size + 512");}
@@ -106,9 +106,9 @@ fn mountable_attributes(attrs:u32)->Result<()>{
     Ok(())
 }
 #[cfg(windows)]
-fn normalize_output(path:&Path,parent:&Path,expected_disk:u32)->Result<()>{
-    use std::os::windows::fs::{MetadataExt,OpenOptionsExt};
-    let f=OpenOptions::new().read(true).write(true).share_mode(1).open(path)?;
+fn normalize_output(path:&Path,parent:&Path,expected_disk:u32)->Result<File>{
+    use std::os::windows::fs::MetadataExt;
+    let f=crate::image_guard::open(path,true)?;
     ensure!(f.metadata()?.is_file(),"expected regular converted image");
     ensure!(crate::win_storage::file_disk(&f)?==expected_disk,"converted image disk mismatch");
     let attrs=f.metadata()?.file_attributes();
@@ -128,7 +128,7 @@ fn normalize_output(path:&Path,parent:&Path,expected_disk:u32)->Result<()>{
     mountable_attributes(f.metadata()?.file_attributes())?;
     f.sync_all()?;
     println!("Windows VHD/VHDX attributes: PASS (not sparse, compressed or EFS-encrypted)");
-    Ok(())
+    Ok(f)
 }
 // Free space and allocated-size diagnostics. Dynamic VHDX allocation depends on
 // virtual blocks and metadata; allocated RAW bytes are an estimate, not a bound.
@@ -201,23 +201,24 @@ fn produce_with_options(dest:&Path,fixed:bool,staging:Option<&Path>,keep_raw:boo
     let size=capture(&raw)?;format.validate(size)?;
     ensure!(fs::metadata(&raw)?.len()==size,"staged RAW length mismatch");
     #[cfg(windows)] ensure!(crate::win_storage::path_disk(&raw)?==stage_guard.disk,"staged RAW disk mismatch");
-    let mut src=File::open(&raw)?;crate::clone::layout(&mut src,size,size,512)?;drop(src);
+    let mut src=crate::image_guard::open(&raw,false)?;crate::clone::layout(&mut src,size,size,512)?;
     // Only a completed, layout-validated RAW may be deliberately retained.
     raw_stage.keep_raw=keep_raw;
     space_report(parent,&raw,size,format,fixed)?;
-    let status=Command::new(&exe).args(["convert","-p","-f","raw","-O",format.driver(),"-o",format.options(fixed)]).arg(&raw).arg(&tmp).status()?;
+    let status=crate::qemu_command::command(&exe)?.args(["convert","-p","-f","raw","-O",format.driver(),"-o",format.options(fixed)]).arg(&raw).arg(&tmp).status()?;
     if !status.success(){
         if let Ok(free)=available(parent){eprintln!("Destination free after conversion failure: {:.2} GiB",gib(free));}
         anyhow::bail!("qemu-img convert failed ({status}); check destination capacity/filesystem and QEMU version. Use --staging-dir on another volume and --keep-raw to retain a verified RAW on export failure.");
     }
-    #[cfg(windows)] normalize_output(&tmp,parent,out_guard.disk)?;
+    #[cfg(windows)] let result=normalize_output(&tmp,parent,out_guard.disk)?;
+    #[cfg(not(windows))] let result=crate::image_guard::open(&tmp,true)?;
     check_size(&exe,&tmp,format,size)?;
-    let status=Command::new(&exe).args(["compare","-p","-f","raw","-F",format.driver()]).arg(&raw).arg(&tmp).status()?;
+    let status=crate::qemu_command::command(&exe)?.args(["compare","-p","-f","raw","-F",format.driver()]).arg(&raw).arg(&tmp).status()?;
     ensure!(status.success(),"virtual disk content comparison failed");
-    let result=OpenOptions::new().read(true).write(true).open(&tmp)?;
+
     #[cfg(windows)] ensure!(crate::win_storage::file_disk(&result)?==out_guard.disk,"virtual disk output ownership mismatch");
-    result.sync_all()?;drop(result);
-    fs::hard_link(&tmp,&dest).context("publish verified image without replacing an existing file (requires hard-link support)")?;
+
+    crate::image_guard::publish(&result,&tmp,&dest).context("publish verified image without replacing an existing file (requires hard-link support)")?;
     raw_stage.keep_raw=false;
     println!("Virtual disk verified: {} ({size} logical bytes)",dest.display());Ok(())
 }
@@ -253,19 +254,20 @@ fn produce_stream(dest:&Path,fixed:bool,image:&mut (impl Read+Seek),size:u64)->R
     #[cfg(windows)] let out_guard=crate::win_storage::archive_directory(&stage.dir)?;
     #[cfg(windows)] ensure!(out_guard.disk==guard.disk,"output directory disk mismatch");
     let tmp=stage.dir.join("image.tmp");
-    let mut cmd=Command::new(&exe);
+    let mut cmd=crate::qemu_command::command(&exe)?;
     // Single coroutine keeps the bounded single-block DDR cache effective.
     cmd.args(["convert","-p","-m","1","-f","raw","-O",format.driver(),"-o",format.options(fixed)]);
     crate::stream_nbd::run(image,size,&mut cmd,&[tmp.as_os_str()]).context("streamed conversion failed; no final image published")?;
-    #[cfg(windows)] normalize_output(&tmp,parent,out_guard.disk)?;
+    #[cfg(windows)] let result=normalize_output(&tmp,parent,out_guard.disk)?;
+    #[cfg(not(windows))] let result=crate::image_guard::open(&tmp,true)?;
     check_size(&exe,&tmp,format,size)?;
     println!("Comparing virtual image against original verified DDR (no RAW)...");
-    let mut cmd=Command::new(&exe);cmd.args(["compare","-p","-f","raw","-F",format.driver()]);
+    let mut cmd=crate::qemu_command::command(&exe)?;cmd.args(["compare","-p","-f","raw","-F",format.driver()]);
     crate::stream_nbd::run(image,size,&mut cmd,&[tmp.as_os_str()]).context("streamed content comparison failed")?;
-    let result=OpenOptions::new().read(true).write(true).open(&tmp)?;
+
     #[cfg(windows)] ensure!(crate::win_storage::file_disk(&result)?==out_guard.disk,"virtual disk output ownership mismatch");
-    result.sync_all()?;drop(result);
-    fs::hard_link(&tmp,&dest).context("publish verified image without overwriting existing file")?;
+
+    crate::image_guard::publish(&result,&tmp,&dest).context("publish verified image without overwriting existing file")?;
     println!("Virtual disk verified: {} ({size} logical bytes; no RAW)",dest.display());Ok(())
 }
 // DDR v2 contains a volume, not a bootable disk. Synthesize the same 1 MiB
@@ -304,10 +306,7 @@ pub fn export_with_options(image:&Path,dest:&Path,fixed:bool,engine:&crate::engi
     Format::from_path(dest).context("output must be .vhd or .vhdx")?;unused(dest)?;
     #[cfg(windows)] let checked=crate::win_storage::plain_path(image)?;
     #[cfg(not(windows))] let checked=image.to_owned();
-    let mut opts=OpenOptions::new();opts.read(true);
-    #[cfg(windows)] {use std::os::windows::fs::OpenOptionsExt;opts.share_mode(1);}
-    let file=opts.open(&checked)?;ensure!(file.metadata()?.is_file(),"regular DDR file required");
-    #[cfg(target_os="linux")] {use std::os::fd::AsRawFd;ensure!(unsafe{libc::flock(file.as_raw_fd(),libc::LOCK_SH|libc::LOCK_NB)}==0,"archive is locked for writing");}
+    let file=crate::image_guard::open(&checked,false)?;
     let mut reader=BufReader::new(file);
     if crate::disk_image::is_disk(&mut reader)?{
         let mut img=crate::disk_image::DiskImage::open(reader,engine)?;let size=img.size;let sector=img.sector;
@@ -356,7 +355,7 @@ pub fn mount(image:&Path,readonly:bool,no_drive_letter:bool)->Result<()>{
     #[cfg(windows)] {
         let path=crate::win_storage::plain_path(image)?;
         use std::os::windows::fs::MetadataExt;
-        let meta=fs::metadata(&path)?;ensure!(meta.is_file(),"mount requires regular image file");
+        let pinned=crate::image_guard::open(&path,false)?;let meta=pinned.metadata()?;ensure!(meta.is_file(),"mount requires regular image file");
         mountable_attributes(meta.file_attributes())?;
         let text=path.to_str().context("invalid path")?;let text=text.strip_prefix(r"\\?\").unwrap_or(text).replace('\'',"''");
         let flag=if no_drive_letter{" -NoDriveLetter"}else{""};
