@@ -1,6 +1,6 @@
 # DiskDump — project state / Codex handoff
 
-Updated 2026-12-08. Version: 0.4.0. Active branch: fix/ddr-v3-recovery-validation; draft PR https://github.com/pastrello/diskdump/pull/1. No merge, tag or version bump performed. This file summarizes current state; historical evidence remains in ROADMAP.md and docs/LAB-TESTS.md.
+Updated 2026-12-12. Current candidate: 0.4.2 (feature-frozen, operator functional approval). Active consolidation branch: feat/portable-native-mount; stacked draft PRs #1–#3. Read the final freeze section and docs/RELEASE-042.md first; earlier sections are historical evidence. No merge/tag or production release.
 
 ## Product and architecture
 
@@ -54,3 +54,6 @@ CI 48615973117: Windows 34/34 (real QEMU test skipped by env), Linux 31/31 inclu
 
 ### Windows mount compatibility — sparse file attributes (2026-12-10)
 User confirmed real VHDX mount failure HRESULT 0xc03a001a was caused by SparseFile; clearing it manually resolved mounting. All previous CI/Full runs 48618701363/48618701186 passed, including QEMU 11.1.4 DDR v2/v3 stream conversion and sector comparison on synthetic fixtures. Windows-created VHD/VHDX now normalize the backing file in place before size/content verification and atomic no-overwrite publication, on both streaming and legacy staging/live dump paths. FSCTL_SET_SPARSE clears sparse flag, free space estimate checks potential allocation, file length and attributes rechecked, failure aborts publication. Dynamic virtual allocation remains unchanged; host allocation may grow to file length, not necessarily virtual size. Reject compressed/EFS destinations rather than modifying their settings. Existing images supplied to mount are never modified; actionable attribute error. Mount defaults to eligible drive letters; --no-drive-letter is for inspection, not write protection. Read-only mandatory, never force duplicate disk IDs online. Linux export unaffected; images transferred to Windows may require attribute check there. New regression/CI pending; large archive mount confirmed by user after manual correction, automatic normalization not yet lab-tested.
+
+## 2026-12-12 — 0.4.2 freeze / approved next cycle
+Operator reports tests OK after automatic SparseFile fix and approves freeze, independent review/consolidation and 0.4.3 planning. CI code 6dd6bc9: Windows 36/36, Linux 31/31, Full QEMU 11.1.4 conversion, compare, attribute normalization and packaging passed (48654659930 / 48654659920). This is functional lab approval, not production release. See docs/RELEASE-042.md for review checklist, exact code provenance and unresolved evidence. PRs #1, #2 and #3 remain draft and unmerged pending independent review; main is preserved. No new physical disk operations. Next branch feat/0.4.3-capture-expansion will carry planning only until reviewed fixes are integrated; no new code features in frozen candidate. See active roadmap at end of ROADMAP.md.
