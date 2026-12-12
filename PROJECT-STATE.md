@@ -61,3 +61,5 @@ Operator reports tests OK after automatic SparseFile fix and approves freeze, in
 2026-12-12 audit update: Windows 39/39 with QEMU 11.1.4. See [release review](docs/RELEASE-042.md) for the revised candidate, provider dry-run and Full redistribution gates. No stable release yet.
 
 2026-12-12 provider update. Operator dry-run failed before DDR verification with Windows error 32. Diagnostic build identified the active root pagefile. Fix 0f2d7bc checks root entry attributes and resolves the volume extent without opening paging data. Nested paths retain handle checks. Local Windows 40/40 including QEMU 11.1.4, release SHA256 E92332750A63EC1BD8487B0E4CDE5A32F29F2A0DAA21F44E2C879873296D42EC. Repeat native dry-run pending. Prior CI does not cover this change.
+
+Provider follow-up: direct root pagefile attributes also failed with error 32 in the VM. 0c766f1 requires an unambiguous regular entry from Windows directory enumeration on that error before checking the volume extent. Local Windows 41/41 with QEMU and locked temporary file. Release SHA256 1B28D475823945758F0693A75EBEB5968D95379007D4A72C4B6BDAC26F551558. Native retest pending.
