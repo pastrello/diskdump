@@ -76,6 +76,12 @@ fn volume_root(path: &str) -> Result<&str> {
     Ok(&path[..=end])
 }
 
+fn root_pagefile(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes[1..].eq_ignore_ascii_case(br":\pagefile.sys")
+}
+
 pub fn verify_dependencies(
     report: &str,
     target: u32,
@@ -201,7 +207,7 @@ mod native {
             .share_mode(7)
             .custom_flags(0x02000000)
             .open(path)
-            .context("open path for ownership query")?;
+            .with_context(|| format!("open path for ownership query: {}", path.display()))?;
         file_disk(&file)
     }
 
@@ -244,6 +250,28 @@ mod native {
     // parent through its handle; access errors are never treated as missing paths.
     pub fn dependency_disk(path: &Path) -> Result<u32> {
         ensure!(path.is_absolute(), "dependency path must be absolute");
+        // An active paging file may deny even a zero-access open. For an
+        // ordinary root entry there is no intervening folder mount. Inspect
+        // the entry without following links, then query the root's real extent.
+        if path.to_str().is_some_and(super::root_pagefile) {
+            use std::os::windows::ffi::OsStrExt;
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetFileAttributesW(name: *const u16) -> u32;
+            }
+            let name: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let attrs = unsafe { GetFileAttributesW(name.as_ptr()) };
+            if attrs == u32::MAX {
+                let error = std::io::Error::last_os_error();
+                // A configured next-boot file may not yet exist.
+                if error.raw_os_error() != Some(2) {
+                    return Err(error).with_context(|| format!("inspect {}", path.display()));
+                }
+            } else {
+                ensure!(attrs & (0x400 | 0x10) == 0, "ambiguous paging file entry");
+            }
+            return path_disk(path.parent().context("missing pagefile root")?);
+        }
         let mut current = path;
         loop {
             match std::fs::metadata(current) {
@@ -349,6 +377,21 @@ mod tests {
         std::fs::remove_dir(real).unwrap();
         std::fs::remove_dir(root).unwrap();
         assert!(accepted_real && rejected_alias);
+    }
+    #[test]
+    fn only_direct_root_paging_files_use_volume_query() {
+        assert!(root_pagefile(r"C:\pagefile.sys"));
+        assert!(root_pagefile(r"f:\PAGEFILE.SYS"));
+        for path in [
+            r"F:\mount\pagefile.sys",
+            r"C:\pagefile.sys:ads",
+            r"\\host\pagefile.sys",
+            r"C:\dump.sys",
+            "",
+        ] {
+            assert!(!root_pagefile(path));
+        }
+        assert!(verify_dependencies("PATH|F:\\pagefile.sys\nGUARD_OK", 2, |_, _| Ok(2)).is_err());
     }
     #[test]
     fn dependency_conflicts_and_unknowns_fail_closed() {
