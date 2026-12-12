@@ -38,6 +38,7 @@ pub fn run(image:&mut (impl Read+Seek),size:u64,command:&mut Command,tail:&[&std
         ensure!(start.elapsed()<Duration::from_secs(30),"qemu-img local NBD connection timed out");
         std::thread::sleep(Duration::from_millis(20));
     };
+    drop(listener);
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(300)))?;
     stream.set_write_timeout(Some(Duration::from_secs(300)))?;
@@ -90,7 +91,7 @@ pub fn run(image:&mut (impl Read+Seek),size:u64,command:&mut Command,tail:&[&std
                     if peer_owned(&s,child.0.id())?{accepted=true;break;}
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                if accepted{break s;}
+                if accepted && child.0.try_wait()?.is_none(){break s;}
                 drop(s);
             },
             Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>{},

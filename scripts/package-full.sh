@@ -106,11 +106,12 @@ rm -- "$stage/test.raw" "$stage/test.vhdx"
 ( cd "$pkg"; find . -type f -print0 | sort -z | xargs -0 sha256sum ) > "$stage/SHA256SUMS.txt"
 mv -- "$stage/SHA256SUMS.txt" "$pkg/SHA256SUMS.txt"
 bsdtar -a -cf "$stage/full.zip" -C "$pkg" .
-# Atomic no-replace publication, same volume.
-ln -- "$stage/full.zip" "$out" || die "Cannot publish ZIP (existing file or unsupported hard links)"
 if [[ -n "$sources" ]]; then
     mkdir -- "$sources" || die "Cannot publish source directory"
     cp -a -- "$stage/sources/." "$sources/"
+    (cd "$sources"; sha256sum -c SHA256SUMS.txt)
 fi
+# Never publish the binary ZIP before the requested source copy succeeds.
+ln -- "$stage/full.zip" "$out" || die "Cannot publish ZIP (existing file or unsupported hard links)"
 printf 'Local full package: %s\n' "$out"
 printf 'Redistribution requires corresponding-source and license review.\n'

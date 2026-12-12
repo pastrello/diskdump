@@ -77,3 +77,5 @@ Default DDR v2/v3 export and Windows DDR mount with --output now stream the veri
 - 0.6.0: native Windows DDR read-only mount (WinSpd feasibility/license/signed driver; optional, no automatic driver setup), EXT4 smart support, broader layouts. Linux NBD stays available.
 - 0.7.0: GUI, resume/checkpoint, recovery media and independent extractor.
 - 1.0.0: production release only after physical hardware, recovery, safety, application-consistency scope and documentation acceptance. No date commitments. Version sequence approved; later implementation details remain conditional on feasibility.
+
+2026-12-12 audit update: Windows 39/39 with QEMU 11.1.4. See [release review](docs/RELEASE-042.md) for the revised candidate, provider dry-run and Full redistribution gates. No stable release yet.

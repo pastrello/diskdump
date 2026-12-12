@@ -57,3 +57,5 @@ User confirmed real VHDX mount failure HRESULT 0xc03a001a was caused by SparseFi
 
 ## 2026-12-12 — 0.4.2 freeze / approved next cycle
 Operator reports tests OK after automatic SparseFile fix and approves freeze, independent review/consolidation and 0.4.3 planning. CI code 6dd6bc9: Windows 36/36, Linux 31/31, Full QEMU 11.1.4 conversion, compare, attribute normalization and packaging passed (48654659930 / 48654659920). This is functional lab approval, not production release. See docs/RELEASE-042.md for review checklist, exact code provenance and unresolved evidence. PRs #1, #2 and #3 remain draft and unmerged pending independent review; main is preserved. No new physical disk operations. Next branch feat/0.4.3-capture-expansion will carry planning only until reviewed fixes are integrated; no new code features in frozen candidate. See active roadmap at end of ROADMAP.md.
+
+2026-12-12 audit update: Windows 39/39 with QEMU 11.1.4. See [release review](docs/RELEASE-042.md) for the revised candidate, provider dry-run and Full redistribution gates. No stable release yet.
