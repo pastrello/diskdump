@@ -1,0 +1,13 @@
+# 0.4.3 — capture and expansion cycle (planning only)
+
+Parent: feature-frozen 0.4.2, docs/RELEASE-042.md. Await independent Codex review, safety dry-run and integration of all parent fixes before feature implementation. No new disk writes or VSS creation are authorized. Maintain version 0.4.2 until the first coherent 0.4.3 implementation.
+
+## Work packages, in order
+
+1. **Direct live capture to virtual image.** Inspect clone::backup_virtual, with_composite and shared stream_nbd. Propose a two-phase output transaction: stage only the output-format file; stream from retained composite source; verify size/content while snapshot remains available; run all post-capture EFI/GPT/identity checks and confirm exact owned VSS cleanup; only then publish. Do not publish from inside a callback before VSS cleanup succeeds. Keep original disk untouched, destination separate, explicit VSS consent, no automatic RAW fallback. Preserve old option as explicit compatibility route if practical. Test short reads, conversion/compare failure, cleanup failure, source change, output collision and child failure; no real disk write tests in CI.
+2. **Destination-only expansion.** Planning-only model first. Reuse shared geometry checks; verify actual NTFS/provider-supported maximum and partition adjacency; preserve EFI/MSR and required recovery partitions; GPT backup table relocation validated; require exact isolated disposable target, explicit confirmation, exclusive ownership and source absent where IDs collide. Never modify original source, never automatically force disk online. Prototype native mature tools on disposable target; do not invent a filesystem resize implementation. Verify NTFS/files/boot after execution. Failure must not claim successful resize.
+3. **Progress and resource usage.** Record phase timings, bytes served, allocated output size and free space; estimate based on measured work, not promised speed. Keep bounded memory, mandatory compare and no intermediate RAW as primary constraints.
+4. **Linux native NBD acceptance.** Read-only kernel attach/mount in isolated VM; verify RO, representative file hashes, unmount and exact device detach. Existing NBD fixture tests do not prove actual filesystem mounting. No production system or automatic module/driver installation.
+5. **Exit gates.** Windows/Linux CI, real bundled QEMU, versioned portable packages, operator acceptance on disposable lab, audit findings closed. Update AGENTS/PROJECT-STATE/ROADMAP. Then begin 0.5.0 shared smaller-disk reconstruction per docs/SMALLER-DISKS.md.
+
+Out of scope: native Windows DDR driver, EXT4 smart, actual shrink, QCOW2/VMDK, GUI. Reassess feasibility without sacrificing recovery or safety.
