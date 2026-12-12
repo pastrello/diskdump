@@ -15,7 +15,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install QEMU image utility for integration tests
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y qemu-utils
       - run: cargo test --locked
+        env:
+          DISKDUMP_TEST_QEMU: ${{ runner.os == 'Linux' && '1' || '' }}
       - run: cargo build --release --locked
       - name: Package Linux
         if: runner.os == 'Linux'

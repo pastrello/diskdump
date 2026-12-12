@@ -1,3 +1,5 @@
+mod image_guard;
+mod qemu_command;
 mod system_command;
 mod analysis;
 mod vss;
@@ -6,6 +8,8 @@ mod engine;
 mod sparse;
 mod clone;
 mod disk_image;
+mod virtual_disk;
+mod cli_help;
 #[cfg(any(windows, test))]
 mod win_storage;
 use anyhow::{ensure, Context, Result};
@@ -14,22 +18,126 @@ use std::{fs::{File, OpenOptions}, io::{Read, Write, BufReader, BufWriter, Seek,
 const MAGIC: &[u8;8] = b"DDR00001";
 const BLOCK: usize = 4 * 1024 * 1024;
 #[derive(Parser)]
-#[command(version, about="Experimental disk image archive; offline physical capture; experimental")]
+#[command(version, about="DiskDump - disk backup, cloning and recovery", after_help=cli_help::TOP)]
 struct Cli { #[command(subcommand)] cmd: Command }
 #[derive(Subcommand)]
 enum Command {
-    Dump { source: PathBuf, image: PathBuf, #[arg(long)] offline: bool, #[arg(long)] online: bool, #[arg(long)] smart: bool, #[arg(long,default_value_t=3)] level:i32, #[arg(long,default_value_t=0)] threads:usize },
+    /// Create a DDR backup or a virtual disk image
+    #[command(after_help=r#"Examples:
+  diskdump dump source.img backup.ddr
+  diskdump dump disk0 E:\windows.ddr --online --smart
+  diskdump dump C: E:\volume.ddr --online --smart
+  diskdump dump disk0 E:\windows.vhdx --online --smart
+  diskdump dump disk0 E:\azure.vhd --online --smart --fixed
+  Linux offline lab: diskdump dump /dev/sdb backup.ddr --offline
+Windows online capture requires elevation and a separate local backup disk.
+Virtual output requires qemu-img and temporary sparse RAW staging. See help qemu."#)]
+    Dump {
+        /// Source file, Windows diskN/NTFS drive, or offline Linux whole disk
+        source: PathBuf,
+        /// New output file (.ddr, or .vhd/.vhdx for online whole-disk capture)
+        image: PathBuf,
+        /// Fixed virtual disk allocation (VHD is always fixed; VHDX defaults dynamic)
+        #[arg(long)] fixed:bool,
+        /// Capture an already offline, read-only physical source
+        #[arg(long)] offline:bool,
+        /// Capture a supported running Windows system via VSS
+        #[arg(long)] online:bool,
+        /// Skip free NTFS clusters; required with --online
+        #[arg(long)] smart:bool,
+        /// DDR ZSTD compression level (1-19)
+        #[arg(long,default_value_t=3)] level:i32,
+        /// DDR workers (0=auto, up to 8; explicit 1-16)
+        #[arg(long,default_value_t=0)] threads:usize
+    },
+    /// List disks and their basic identity/state
     List,
-    Clone { source:String, target:String, #[arg(long)] dry_run:bool, #[arg(long)] offline:bool, #[arg(long)] online:bool, #[arg(long)] overwrite:bool, #[arg(long)] prepare_target:bool, #[arg(long)] smart:bool, #[arg(long)] resize:bool, #[arg(long)] confirm:Option<String> },
+    /// Export a verified DDR v2 volume or v3 disk to VHD/VHDX
+    #[command(after_help="Examples:\n  diskdump export backup.ddr backup.vhdx\n  diskdump export backup.ddr azure.vhd --fixed\nDDR v2 exports a data-only NTFS partition, not a bootable system.\nRequires qemu-img and space for sparse staging plus final image. See help qemu.")]
+    Export {
+        /// Input DDR v2/v3 archive
+        image:PathBuf,
+        /// New .vhd or .vhdx file; never overwrites
+        destination:PathBuf,
+        /// Fixed virtual capacity (VHD always fixed, VHDX optional)
+        #[arg(long)] fixed:bool,
+        /// Archive verification workers (0=auto; 1-16)
+        #[arg(long,default_value_t=0)] threads:usize
+    },
+    /// Mount a virtual image read-only (Windows)
+    #[command(after_help=r#"Examples (elevated PowerShell):
+  diskdump mount E:\windows.vhdx --readonly
+  diskdump mount E:\backup.ddr --readonly --output E:\inspect.vhdx
+  diskdump unmount E:\inspect.vhdx
+DDR conversion requires qemu-img; native VHD/VHDX mounting does not.
+If Windows reports a duplicate disk ID, use an isolated VM; never force online."#)]
+    Mount {
+        /// VHD/VHDX file, or DDR v2/v3 with --output
+        image:PathBuf,
+        /// Explicitly request read-only attachment (required)
+        #[arg(long)] readonly:bool,
+        /// Do not automatically assign drive letters
+        #[arg(long)] no_drive_letter:bool,
+        /// New VHD/VHDX file for DDR conversion; retained after unmount
+        #[arg(long)] output:Option<PathBuf>,
+        /// DDR verification workers (0=auto; 1-16)
+        #[arg(long,default_value_t=0)] threads:usize
+    },
+    /// Detach the specified VHD/VHDX (Windows); does not delete the file
+    #[command(after_help=r"Example: diskdump unmount E:\inspect.vhdx")]
+    Unmount { #[arg(help="Exact mounted VHD/VHDX path")] image:PathBuf },
+    /// Clone a disk to an equal or larger disposable Windows virtual disk
+    #[command(after_help="Examples (elevated, lab only):\n  diskdump clone disk0 disk3 --online --smart --overwrite --prepare-target --dry-run\n  Repeat without --dry-run and add --confirm TOKEN from that plan.\nWARNING: confirmed writes destroy destination data. Keep original disconnected when booting clone.")]
+    Clone {
+        #[arg(help="Source diskN")] source:String,
+        #[arg(help="Disposable destination diskN")] target:String,
+        #[arg(long,help="Check prerequisites and print confirmation token without writing")] dry_run:bool,
+        #[arg(long,help="Use an already offline/read-only source")] offline:bool,
+        #[arg(long,help="Capture supported running Windows system via VSS")] online:bool,
+        #[arg(long,help="Permit erasure of existing destination partitions/data")] overwrite:bool,
+        #[arg(long,help="Allow offlining the confirmed destination")] prepare_target:bool,
+        #[arg(long,help="Read only needed NTFS clusters (online)")] smart:bool,
+        #[arg(long,help="Plan expansion only; actual resize deferred to isolated boot")] resize:bool,
+        #[arg(long,help="Exact confirmation token from matching dry-run")] confirm:Option<String>
+    },
+    /// Inspect VSS services or test snapshot creation (Windows)
     Vss { #[command(subcommand)] action: vss::Action },
-    Bitmap { volume: String },
-    Plan { disk: String, #[arg(long)] size: Option<String> },
-    Inspect { #[arg(default_value="C:")] volume: String },
-    Read { image: PathBuf, offset: u64, length: u64, destination: PathBuf, #[arg(long)] fast:bool },
-    Verify { image: PathBuf, #[arg(long,default_value_t=0)] threads:usize },
-    Info { image: PathBuf },
-    Restore { image: PathBuf, destination: PathBuf, #[arg(long)] sparse:bool, #[arg(long,default_value_t=0)] threads:usize, #[arg(long)] dry_run:bool, #[arg(long)] overwrite:bool, #[arg(long)] prepare_target:bool, #[arg(long)] confirm:Option<String> },
+    /// Report NTFS allocation bitmap statistics (Windows)
+    Bitmap { #[arg(help="NTFS drive letter, e.g. C:")] volume: String },
+    /// Estimate minimum destination capacity; does not resize (Windows)
+    Plan { #[arg(help="Source diskN")] disk: String, #[arg(long,help="Candidate capacity, e.g. 75GiB")] size: Option<String> },
+    /// Inspect volume filesystem and partition geometry (Windows)
+    Inspect { #[arg(default_value="C:",help="Windows volume drive letter")] volume: String },
+    /// Extract a byte range from a DDR archive
+    #[command(after_help="Example: diskdump read backup.ddr 0 4096 sector.bin")]
+    Read {
+        #[arg(help="Input DDR archive")] image: PathBuf,
+        #[arg(help="Logical byte offset")] offset: u64,
+        #[arg(help="Number of bytes to extract")] length: u64,
+        #[arg(help="New output file")] destination: PathBuf,
+        #[arg(long,help="DDR v2 only: check selected blocks, not full archive")] fast:bool
+    },
+    /// Fully verify a DDR archive and its stored integrity hashes
+    Verify { #[arg(help="Input DDR archive")] image: PathBuf, #[arg(long,default_value_t=0,help="Verification workers (0=auto; 1-16)")] threads:usize },
+    /// Display DDR version, sizes and full verification result
+    Info { #[arg(help="Input DDR archive")] image: PathBuf },
+    /// Restore a DDR archive to RAW or a supported disposable Windows disk
+    #[command(after_help="Examples:\n  diskdump restore backup.ddr restored.img --sparse\n  diskdump restore full.ddr disk3 --overwrite --prepare-target --dry-run\n  Repeat without --dry-run and add --confirm TOKEN from that plan.\nPhysical restore requires DDR v3, equal/larger destination, elevation and explicit confirmation.\nWARNING: confirmed disk restore destroys destination data.")]
+    Restore {
+        #[arg(help="Input DDR archive")] image: PathBuf,
+        #[arg(help="New RAW file, or disposable Windows diskN for DDR v3")] destination: PathBuf,
+        #[arg(long,help="Use sparse allocation for new RAW file only")] sparse:bool,
+        #[arg(long,default_value_t=0,help="Verification workers (0=auto; 1-16)")] threads:usize,
+        #[arg(long,help="Verify archive and plan disk restore without writing")] dry_run:bool,
+        #[arg(long,help="Permit erasure of existing destination partitions/data")] overwrite:bool,
+        #[arg(long,help="Allow offlining the confirmed destination")] prepare_target:bool,
+        #[arg(long,help="Exact confirmation token from matching dry-run")] confirm:Option<String>
+    },
+    /// Show QEMU setup instructions or test the configured executable
+    #[command(long_about=cli_help::QEMU_GUIDE)]
+    Qemu { #[arg(long,help="Locate qemu-img, print resolved path and execute --version")] check:bool },
 }
+
 fn input(p: &Path) -> Result<File> {
     ensure!(std::fs::symlink_metadata(p)?.file_type().is_file(), "regular files only");
     let f = File::open(p)?;
@@ -133,13 +241,21 @@ fn disk_arg(p:&Path)->Option<&str>{let s=p.to_str()?;let d=s.strip_prefix("disk"
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Command::List => list_disks(),
+        Command::Qemu{check}=>{if check{virtual_disk::check_qemu()}else{println!("{}",cli_help::QEMU_GUIDE);Ok(())}},
+        Command::Export{image,destination,fixed,threads}=>virtual_disk::export(&image,&destination,fixed,&engine::Engine::new(3,threads)?),
+        Command::Mount{image,readonly,no_drive_letter,output,threads}=>{
+            ensure!(readonly,"only --readonly mount is supported");
+            #[cfg(not(windows))] {let _=(image,no_drive_letter,output,threads);anyhow::bail!("native mount requires Windows");}
+            #[cfg(windows)] {if let Some(dest)=output{ensure!(virtual_disk::Format::from_path(&image).is_none(),"--output is for DDR archives");virtual_disk::export(&image,&dest,false,&engine::Engine::new(3,threads)?)?;virtual_disk::mount(&dest,readonly,no_drive_letter)}else{virtual_disk::mount(&image,readonly,no_drive_letter)}}
+        },
+        Command::Unmount{image}=>virtual_disk::unmount(&image),
         Command::Clone{source,target,dry_run,offline,online,overwrite,prepare_target,smart,resize,confirm}=>clone::run(&source,&target,dry_run,offline,confirm.as_deref(),online,overwrite,prepare_target,smart,resize),
         Command::Vss{action} => vss::run(action),
         Command::Bitmap{volume} => analysis::bitmap(&volume),
         Command::Plan{disk,size} => analysis::plan(&disk,size.as_deref()),
         Command::Inspect{volume} => inspect_volume(&volume),
         Command::Read{image,offset,length,destination,fast} => read_range(&image,offset,length,&destination,fast),
-        Command::Dump{source,image,offline,online,smart,level,threads}=>{ensure!(online==smart && !(offline && online),"online and smart must be used together; conflicts with offline"); let start=std::time::Instant::now(); let engine=engine::Engine::new(level,threads)?; println!("ZSTD level {}; compression workers {}",engine.level,engine.threads); let result=if online && disk_arg(&source).is_some(){clone::backup(disk_arg(&source).unwrap(),&image,&engine)}else if online {smart::dump_online(&source,&image,&engine)} else {dump(&source,&image,offline,&engine)}; eprintln!("Total elapsed: {} ({})",engine::duration(start.elapsed()),if result.is_ok(){"PASS"}else{"FAIL"}); result.context("dump failed; incomplete output may remain")},
+        Command::Dump{source,image,fixed,offline,online,smart,level,threads}=>{if virtual_disk::Format::from_path(&image).is_some(){ensure!(online && smart && !offline,"virtual dump requires --online --smart and diskN source");ensure!(level==3 && threads==0,"virtual capture does not use DDR compression parameters");let disk=disk_arg(&source).context("virtual dump requires whole diskN source; export DDR v2 for volume backups")?;return clone::backup_virtual(disk,&image,fixed);}ensure!(!fixed,"--fixed is for VHD/VHDX only");ensure!(online==smart && !(offline && online),"online and smart must be used together; conflicts with offline"); let start=std::time::Instant::now(); let engine=engine::Engine::new(level,threads)?; println!("ZSTD level {}; compression workers {}",engine.level,engine.threads); let result=if online && disk_arg(&source).is_some(){clone::backup(disk_arg(&source).unwrap(),&image,&engine)}else if online {smart::dump_online(&source,&image,&engine)} else {dump(&source,&image,offline,&engine)}; eprintln!("Total elapsed: {} ({})",engine::duration(start.elapsed()),if result.is_ok(){"PASS"}else{"FAIL"}); result.context("dump failed; incomplete output may remain")},
         Command::Verify{image,threads}=>verify_file(&image,threads),
         Command::Info{image}=>verify_file(&image,0),
         Command::Restore{image,destination,sparse,threads,dry_run,overwrite,prepare_target,confirm}=>{
@@ -162,6 +278,19 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn help_contract() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+        let help=Cli::try_parse_from(["diskdump","help","qemu"]).err().unwrap().to_string();
+        assert!(help.contains("DISKDUMP_QEMU_IMG") && help.contains("qemu-utils") && help.contains("qemu --check"));
+        let top=Cli::try_parse_from(["diskdump","--help"]).err().unwrap().to_string();
+        assert!(top.contains("backup") && top.contains("help qemu"));
+        let dump=Cli::try_parse_from(["diskdump","dump","--help"]).err().unwrap().to_string();
+        assert!(dump.contains("VSS") && dump.contains("ZSTD") && dump.contains("windows.vhdx"));
+        let restore=Cli::try_parse_from(["diskdump","restore","--help"]).err().unwrap().to_string();
+        assert!(restore.contains("dry-run") && restore.contains("destroys destination data"));
+        assert!(matches!(Cli::try_parse_from(["diskdump","qemu","--check"]).unwrap().cmd,Command::Qemu{check:true}));
+    }
     #[test] fn rejects_truncated() { assert!(scan(&mut &MAGIC[..],None).is_err()); }
     #[test] fn zero_block_roundtrip() {
         let data=vec![0;123]; let mut image=MAGIC.to_vec();

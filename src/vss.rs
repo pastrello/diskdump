@@ -2,8 +2,11 @@ use anyhow::Result;
 use clap::Subcommand;
 #[derive(Subcommand)]
 pub enum Action {
+    /// Report VSS service, writers, providers and shadow storage
     Check,
-    Test { volume:String, #[arg(long)] confirm_snapshot:bool },
+    /// Create and remove a temporary snapshot to test access (lab only)
+    #[command(after_help="Example: diskdump vss test C: --confirm-snapshot\nRequires elevation; snapshot may consume shadow storage. No application consistency guarantee.")]
+    Test { #[arg(help="NTFS drive letter")] volume:String, #[arg(long,help="Authorize temporary snapshot creation")] confirm_snapshot:bool },
 }
 pub fn run(action:Action)->Result<()> {
     #[cfg(windows)]

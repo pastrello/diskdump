@@ -276,6 +276,30 @@ mod win {
     fn plain_path(path:&std::path::Path)->Result<std::path::PathBuf>{
         crate::win_storage::plain_path(path)
     }
+    pub(super) fn backup_virtual(source:&str,dest:&std::path::Path,fixed:bool)->Result<()>{
+        let n=crate::disk_number(source)?;let s=info(n)?;
+        crate::virtual_disk::Format::from_path(dest).context("invalid virtual disk extension")?.validate(s.size)?;
+        ensure!(s.boot && s.system && !s.offline && s.style=="GPT" && s.parts==3 && s.sector==512,"requires supported running GPT system disk");
+        let parent=crate::win_storage::archive_directory(dest.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(std::path::Path::new(".")))?;
+        let archive_disk=parent.disk;
+        ensure!(archive_disk!=n,"virtual image must be on a different local disk");
+        let archive_guard=info(archive_disk)?;
+        ensure!(archive_guard.id!=s.id && archive_guard.serial!=s.serial,"virtual image disk aliases source");
+        let mut src=open(n,false)?;check_handle(&src,&s)?;
+        layout(&mut src,s.size,s.size,s.sector)?;let spec=hot_spec(&mut src,&s)?;
+        ensure!(info(n)?==s,"source changed");
+        crate::virtual_disk::produce(dest,fixed,|raw|{
+            let stage=crate::win_storage::archive_directory(raw.parent().context("missing staging directory")?)?;
+            ensure!(stage.disk==archive_disk && info(archive_disk)?==archive_guard,"staging disk changed");
+            // Retain the directory pins and validate the raw file before capture.
+            with_composite(src,&s,spec,true,|composite|{
+                ensure!(info(archive_disk)?==archive_guard,"staging disk changed before capture");
+                crate::virtual_disk::capture_raw(composite,s.size,raw)
+            })?;
+            ensure!(info(archive_disk)?==archive_guard && crate::win_storage::path_disk(raw)?==archive_disk,"staging disk changed after capture");
+            Ok(s.size)
+        })
+    }
     pub(super) fn backup(source:&str,dest:&std::path::Path,engine:&crate::engine::Engine)->Result<()>{
         let n=crate::disk_number(source)?;let s=info(n)?;
         ensure!(s.boot && s.system && !s.offline && s.style=="GPT" && s.parts==3 && s.sector==512,"requires supported running GPT system disk");
@@ -433,4 +457,9 @@ pub fn backup(source:&str,dest:&std::path::Path,engine:&crate::engine::Engine)->
 pub fn restore(image:&std::path::Path,target:&str,dry:bool,overwrite:bool,prepare:bool,confirm:Option<&str>,engine:&crate::engine::Engine)->Result<()>{
  #[cfg(windows)] {win::restore(image,target,dry,overwrite,prepare,confirm,engine)}
  #[cfg(not(windows))] {let _=(image,target,dry,overwrite,prepare,confirm,engine);anyhow::bail!("physical restore requires Windows")}
+}
+
+pub fn backup_virtual(source:&str,dest:&std::path::Path,fixed:bool)->Result<()>{
+ #[cfg(windows)] {win::backup_virtual(source,dest,fixed)}
+ #[cfg(not(windows))] {let _=(source,dest,fixed);anyhow::bail!("online virtual disk capture requires Windows")}
 }

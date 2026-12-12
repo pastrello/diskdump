@@ -1,4 +1,4 @@
-# DiskDump 0.4.0 (experimental)
+# DiskDump 0.4.1 (experimental)
 Portable Rust disk imaging, cloning and recovery tool. Experimental; not for production. Regular-file backup/restore on Windows and Linux; Windows lab-only offline and VSS online clone, whole-disk DDR v3 backup/restore for the restricted GPT system layout described below. Physical writes require explicit confirmation and a disposable offline target. Do not change production disk flags. A privileged concurrent change remains outside the consistency guarantee.
 
 **Recovery audit branch:** DDR v3 finalization now waits for post-capture EFI/GPT checks and VSS cleanup; failed captures before that point lack the required digest. Smart reads preserve every cluster intersecting the last MiB. See [audit findings and unresolved safety gaps](docs/RECOVERY-AUDIT.md) and [lab protocol](docs/LAB-TESTS.md). Synthetic recovery passed on Windows/Linux. The operator reports DDR v3 restore and isolated boot with only the restored disk in another XCP-ng VM, using the earlier 0.4.0 executable (SHA256 recorded in the lab notes). Capture/readback logs and lab validation of this corrected branch remain pending. The executable version stays 0.4.0: identify test binaries by commit and SHA256.
@@ -15,6 +15,9 @@ diskdump restore test.ddr restored.img
 diskdump read test.ddr 0 4096 first-sector.bin
 ```
 Windows inspect reports filesystem, volume size/free space, partition layout and advisory NTFS supported minimum size. It is not an allocation bitmap or a snapshot. Physical capture: from elevated PowerShell, use `diskdump dump diskN backup.ddr --offline` only for a disposable already offline/read-only non-system disk, replacing N after checking identity. A Windows disk may reject raw access while offline; fail closed. Linux: `sudo diskdump dump /dev/sdX backup.ddr --offline` only for a disposable unmounted kernel-read-only disk. Outputs must not exist; failures may leave partial files. Keep all inputs stable. DDR v1 remains compatible. VSS, NTFS smart capture, persistent index, resume and shrink are pending. Portable packages in Actions. 
+
+
+**0.4.1 candidate:** see [Virtual Disk Engine](docs/VIRTUAL-DISKS.md) for VHD/VHDX dump, DDR export and native read-only mount. Requires optional trusted qemu-img for conversion; uses sparse RAW staging, no intermediate DDR. No automatic resize. CI/lab status tracked in PROJECT-STATE.md.
 
 ## Read-only Windows analysis (elevated PowerShell)
 `diskdump bitmap C:` reads the NTFS allocation bitmap with FSCTL_GET_VOLUME_BITMAP, reports cluster counts and last allocated LCN. Live results are advisory, not consistent snapshots. `diskdump plan disk0 --size 75GiB` estimates a fixed-offset layout using NTFS SizeMin and preserves other partitions at full size; it does not relocate partitions or guarantee shrink success. Units GB and GiB differ. Inspect now reports the original minimum-size error. VSS and smart capture remain pending.
@@ -53,3 +56,6 @@ Archive disk ownership is checked through retained file handles and native volum
 `vss check` now uses CIM for shadowstorage: a successful empty list is reported normally, while query failures still abort. No automatic VSS configuration or disk-state changes are made by inventory. See [current state](PROJECT-STATE.md), [audit](docs/RECOVERY-AUDIT.md) and [shared smaller-disk design](docs/SMALLER-DISKS.md).
 
 Corrected DDR capture/restore (7a0eead) and boot with only the restored disk were explicitly confirmed by the operator using the new F: backup. The later safety build 0914413 passed [Windows/Linux CI](https://github.com/pastrello/diskdump/actions/runs/48200301103); its native identity/dependency checks still require lab validation. See PROJECT-STATE.md for current evidence and binary identities.
+
+### Built-in help (0.4.1 candidate)
+`diskdump --help` lists commands; `diskdump <command> --help` describes options and examples. Use `diskdump help qemu` or `diskdump qemu` for Windows/Linux setup and `diskdump qemu --check` to resolve and test the configured executable. The check is read-only and does not install anything. Existing VHD/VHDX mounting does not require QEMU. On Windows use the x64 download linked from https://www.qemu.org/download/; Debian/Ubuntu use `sudo apt install qemu-utils`; Rocky/Alma/Fedora use `sudo dnf install qemu-img` (enabled distribution repositories). Explicit DISKDUMP_QEMU_IMG takes precedence over PATH. See the built-in guide for commands.
