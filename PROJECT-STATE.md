@@ -67,3 +67,5 @@ Provider follow-up: direct root pagefile attributes also failed with error 32 in
 ## 0.4.2 native provider dry-run, candidate 8bc24f0
 
 Operator supplied restore-pagefile2.txt and exit code 0 after testing the pagefile2 build. The log confirms full verification of an 80 GiB DDR in 3m40s, three GPT partitions and disk2 matching the prior inventory (120 GiB, GPT, 512/512, online, neither boot nor system). Final message "DRY RUN: no disk writes". This resolves the reproduced pagefile provider blocker for this VM. The requested archive was E:\windows-full-v040-fixed-02.ddr. The transcript does not independently record the executable hash or archive path. No offline transition, write, readback or boot tested in this run. No overwrite approved. [CI](https://github.com/pastrello/diskdump/actions/runs/49011080568) and [Full Portable](https://github.com/pastrello/diskdump/actions/runs/49011080577) passed for 8bc24f0. Full redistribution review remains open.
+
+2026-12-13: 0.4.3 planning expanded to include indexed DDR recovery alongside direct capture, destination expansion and Linux NBD acceptance. No new format or CLI implemented yet. See docs/PLAN-043.md.

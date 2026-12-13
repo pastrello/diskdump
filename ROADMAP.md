@@ -81,3 +81,5 @@ Default DDR v2/v3 export and Windows DDR mount with --output now stream the veri
 2026-12-12 audit update: Windows 39/39 with QEMU 11.1.4. See [release review](docs/RELEASE-042.md) for the revised candidate, provider dry-run and Full redistribution gates. No stable release yet.
 
 2026-12-12 consolidation completed at cc0ddb0. Native provider dry-run passed. Lite draft prepared. See Issue #4 for distribution decisions. Next development branch feat/0.4.3-capture-expansion contains the audited fixes.
+
+2026-12-13: 0.4.3 also includes self-contained DDR block indexing and selective NTFS recovery (partitions, ls, single-file cp). Preserve full verification and legacy readers. See docs/PLAN-043.md.
