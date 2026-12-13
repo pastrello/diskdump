@@ -289,7 +289,7 @@ mod win {
         layout(&mut src,s.size,s.size,s.sector)?;let spec=hot_spec(&mut src,&s)?;
         ensure!(info(n)?==s,"source changed");
         if !stage_raw {
-            return crate::virtual_disk::stream_transaction(dest,fixed,s.size,|dir,convert|{
+            return crate::virtual_disk::stream_transaction(dest,fixed,s.size,true,|dir,convert|{
                 let stage=crate::win_storage::archive_directory(dir)?;
                 ensure!(stage.disk==archive_disk && info(archive_disk)?==archive_guard,"output disk changed");
                 with_composite(src,&s,spec,true,|composite|{

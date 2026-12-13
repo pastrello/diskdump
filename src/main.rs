@@ -1,3 +1,4 @@
+mod pass_check;
 mod image_guard;
 mod qemu_command;
 mod system_command;

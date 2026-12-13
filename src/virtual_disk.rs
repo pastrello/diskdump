@@ -239,14 +239,14 @@ fn volume_mbr(size:u64,signature:u32)->Result<[u8;512]>{
 // A virtual image is produced in the destination directory, not in a RAW file.
 // Compare the output against a second independent read of the verified DDR.
 fn produce_stream(dest:&Path,fixed:bool,image:&mut (impl Read+Seek),size:u64)->Result<()>{
-    stream_transaction(dest,fixed,size,|_,convert| convert(image))
+    stream_transaction(dest,fixed,size,false,|_,convert| convert(image))
 }
 
 // The owner controls the source lifetime. A conversion can only prepare a
 // pinned file. Publication requires the owner to return successfully, including
 // post-capture checks and cleanup of any snapshot.
 pub(crate) fn stream_transaction<R:Read+Seek>(
-    dest:&Path, fixed:bool, size:u64,
+    dest:&Path, fixed:bool, size:u64, live:bool,
     owner:impl FnOnce(&Path,&mut dyn FnMut(&mut R)->Result<()>)->Result<()>,
 )->Result<()>{
     let format=Format::from_path(dest).context("output must be .vhd or .vhdx")?;
@@ -273,13 +273,24 @@ pub(crate) fn stream_transaction<R:Read+Seek>(
         let mut cmd=crate::qemu_command::command(&exe)?;
         // Single coroutine keeps the bounded single-block DDR cache effective.
         cmd.args(["convert","-p","-m","1","-f","raw","-O",format.driver(),"-o",format.options(fixed)]);
-        crate::stream_nbd::run(image,size,&mut cmd,&[tmp.as_os_str()]).context("streamed conversion failed; no final image published")?;
+        let (mut checked,mut plain)=if live {(Some(crate::pass_check::Checked::new(image,size)?),None)} else {(None,Some(image))};
+        if let Some(reader)=checked.as_mut(){
+            crate::stream_nbd::run(reader,size,&mut cmd,&[tmp.as_os_str()]).context("live conversion failed")?;
+            reader.compare()?;
+            println!("Live source first pass indexed; checking each 1 MiB block again during comparison");
+        }else{
+            crate::stream_nbd::run(plain.as_deref_mut().context("missing DDR reader")?,size,&mut cmd,&[tmp.as_os_str()]).context("streamed conversion failed; no final image published")?;
+        }
         #[cfg(windows)] let result=normalize_output(&tmp,parent,out_guard.disk)?;
         #[cfg(not(windows))] let result=crate::image_guard::open(&tmp,true)?;
         check_size(&exe,&tmp,format,size)?;
         println!("Comparing virtual image against retained source (no RAW)...");
         let mut cmd=crate::qemu_command::command(&exe)?;cmd.args(["compare","-p","-f","raw","-F",format.driver()]);
-        crate::stream_nbd::run(image,size,&mut cmd,&[tmp.as_os_str()]).context("streamed content comparison failed")?;
+        if let Some(reader)=checked.as_mut(){
+            crate::stream_nbd::run(reader,size,&mut cmd,&[tmp.as_os_str()]).context("live comparison failed; inspect source hash errors and QEMU output")?;
+        }else{
+            crate::stream_nbd::run(plain.as_deref_mut().context("missing DDR reader")?,size,&mut cmd,&[tmp.as_os_str()]).context("streamed content comparison failed")?;
+        }
 
         #[cfg(windows)] ensure!(crate::win_storage::file_disk(&result)?==out_guard.disk,"virtual disk output ownership mismatch");
 
@@ -445,7 +456,7 @@ mod tests{
         let path=stage.dir.join("live.vhdx");
         let size=data.len() as u64;
         for failure in ["source changed","snapshot cleanup failed"] {
-            let err=stream_transaction(&path,false,size,|dir,convert|{
+            let err=stream_transaction(&path,false,size,true,|dir,convert|{
                 convert(&mut std::io::Cursor::new(&data))?;
                 assert!(!dir.join("source.raw").exists() && !path.exists());
                 anyhow::bail!("{failure}")
@@ -453,7 +464,7 @@ mod tests{
             assert_eq!(err.to_string(),failure);
             assert!(!path.exists());
         }
-        let short=stream_transaction(&path,false,size,|_,convert|{
+        let short=stream_transaction(&path,false,size,true,|_,convert|{
             convert(&mut std::io::Cursor::new(&data[..512]))
         });
         assert!(short.is_err() && !path.exists());
@@ -469,12 +480,17 @@ mod tests{
                 Ok(n)
             }
         }
-        let mismatch=stream_transaction(&path,false,size,|_,convert|{
+        let mismatch=stream_transaction(&path,false,size,true,|_,convert|{
+            convert(&mut Changed(std::io::Cursor::new(data.clone()),false))
+        }).unwrap_err();
+        assert!(format!("{mismatch:#}").contains("SOURCE BYTES CHANGED"),"{mismatch:#}");
+        assert!(!path.exists());
+        let mismatch=stream_transaction(&path,false,size,false,|_,convert|{
             convert(&mut Changed(std::io::Cursor::new(data.clone()),false))
         }).unwrap_err();
         assert!(mismatch.to_string().contains("comparison failed"),"{mismatch:#}");
         assert!(!path.exists());
-        let collision=stream_transaction(&path,false,size,|_,convert|{
+        let collision=stream_transaction(&path,false,size,true,|_,convert|{
             convert(&mut std::io::Cursor::new(&data))?;
             fs::write(&path,b"other process")?;
             Ok(())
