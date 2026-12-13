@@ -35,7 +35,7 @@ enum Command {
   diskdump dump disk0 E:\azure.vhd --online --smart --fixed
   Linux offline lab: diskdump dump /dev/sdb backup.ddr --offline
 Windows online capture requires elevation and a separate local backup disk.
-Virtual output requires qemu-img and temporary sparse RAW staging. See help qemu."#)]
+Virtual output streams via qemu-img. Use --stage-raw for legacy staging. See help qemu."#)]
     Dump {
         /// Source file, Windows diskN/NTFS drive, or offline Linux whole disk
         source: PathBuf,
@@ -43,6 +43,8 @@ Virtual output requires qemu-img and temporary sparse RAW staging. See help qemu
         image: PathBuf,
         /// Fixed virtual disk allocation (VHD is always fixed; VHDX defaults dynamic)
         #[arg(long)] fixed:bool,
+        /// Use temporary sparse RAW staging for live VHD/VHDX instead of streaming
+        #[arg(long)] stage_raw:bool,
         /// Capture an already offline, read-only physical source
         #[arg(long)] offline:bool,
         /// Capture a supported running Windows system via VSS
@@ -276,7 +278,7 @@ fn main() -> Result<()> {
         Command::Plan{disk,size} => analysis::plan(&disk,size.as_deref()),
         Command::Inspect{volume} => inspect_volume(&volume),
         Command::Read{image,offset,length,destination,fast} => read_range(&image,offset,length,&destination,fast),
-        Command::Dump{source,image,fixed,offline,online,smart,level,threads}=>{if virtual_disk::Format::from_path(&image).is_some(){ensure!(online && smart && !offline,"virtual dump requires --online --smart and diskN source");ensure!(level==3 && threads==0,"virtual capture does not use DDR compression parameters");let disk=disk_arg(&source).context("virtual dump requires whole diskN source; export DDR v2 for volume backups")?;return clone::backup_virtual(disk,&image,fixed);}ensure!(!fixed,"--fixed is for VHD/VHDX only");ensure!(online==smart && !(offline && online),"online and smart must be used together; conflicts with offline"); let start=std::time::Instant::now(); let engine=engine::Engine::new(level,threads)?; println!("ZSTD level {}; compression workers {}",engine.level,engine.threads); let result=if online && disk_arg(&source).is_some(){clone::backup(disk_arg(&source).unwrap(),&image,&engine)}else if online {smart::dump_online(&source,&image,&engine)} else {dump(&source,&image,offline,&engine)}; eprintln!("Total elapsed: {} ({})",engine::duration(start.elapsed()),if result.is_ok(){"PASS"}else{"FAIL"}); result.context("dump failed; incomplete output may remain")},
+        Command::Dump{source,image,fixed,stage_raw,offline,online,smart,level,threads}=>{if virtual_disk::Format::from_path(&image).is_some(){ensure!(online && smart && !offline,"virtual dump requires --online --smart and diskN source");ensure!(level==3 && threads==0,"virtual capture does not use DDR compression parameters");let disk=disk_arg(&source).context("virtual dump requires whole diskN source; export DDR v2 for volume backups")?;return clone::backup_virtual(disk,&image,fixed,stage_raw);}ensure!(!stage_raw,"--stage-raw requires VHD/VHDX output");ensure!(!fixed,"--fixed is for VHD/VHDX only");ensure!(online==smart && !(offline && online),"online and smart must be used together; conflicts with offline"); let start=std::time::Instant::now(); let engine=engine::Engine::new(level,threads)?; println!("ZSTD level {}; compression workers {}",engine.level,engine.threads); let result=if online && disk_arg(&source).is_some(){clone::backup(disk_arg(&source).unwrap(),&image,&engine)}else if online {smart::dump_online(&source,&image,&engine)} else {dump(&source,&image,offline,&engine)}; eprintln!("Total elapsed: {} ({})",engine::duration(start.elapsed()),if result.is_ok(){"PASS"}else{"FAIL"}); result.context("dump failed; incomplete output may remain")},
         Command::Verify{image,threads}=>verify_file(&image,threads),
         Command::Info{image}=>verify_file(&image,0),
         Command::Restore{image,destination,sparse,threads,dry_run,overwrite,prepare_target,confirm}=>{

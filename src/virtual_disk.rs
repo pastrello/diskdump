@@ -239,13 +239,23 @@ fn volume_mbr(size:u64,signature:u32)->Result<[u8;512]>{
 // A virtual image is produced in the destination directory, not in a RAW file.
 // Compare the output against a second independent read of the verified DDR.
 fn produce_stream(dest:&Path,fixed:bool,image:&mut (impl Read+Seek),size:u64)->Result<()>{
+    stream_transaction(dest,fixed,size,|_,convert| convert(image))
+}
+
+// The owner controls the source lifetime. A conversion can only prepare a
+// pinned file. Publication requires the owner to return successfully, including
+// post-capture checks and cleanup of any snapshot.
+pub(crate) fn stream_transaction<R:Read+Seek>(
+    dest:&Path, fixed:bool, size:u64,
+    owner:impl FnOnce(&Path,&mut dyn FnMut(&mut R)->Result<()>)->Result<()>,
+)->Result<()>{
     let format=Format::from_path(dest).context("output must be .vhd or .vhdx")?;
     format.validate(size)?;
     let exe=qemu()?;let dest=abs(dest)?;unused(&dest)?;
     let parent=dest.parent().context("missing destination directory")?;
     #[cfg(windows)] let guard=crate::win_storage::archive_directory(parent)?;
     let free=available(parent)?;
-    println!("Direct DDR conversion (no intermediate RAW): {:.2} GiB logical; {:.2} GiB destination free",gib(size),gib(free));
+    println!("Direct virtual conversion (no intermediate RAW): {:.2} GiB logical; {:.2} GiB destination free",gib(size),gib(free));
     if format==Format::Vhd || fixed{
         let minimum=if format==Format::Vhd{size.checked_add(512).context("fixed VHD size overflow")?}else{size};
         ensure!(free>=minimum,"insufficient free space for fixed image: {:.2} GiB minimum",gib(minimum));
@@ -254,19 +264,31 @@ fn produce_stream(dest:&Path,fixed:bool,image:&mut (impl Read+Seek),size:u64)->R
     #[cfg(windows)] let out_guard=crate::win_storage::archive_directory(&stage.dir)?;
     #[cfg(windows)] ensure!(out_guard.disk==guard.disk,"output directory disk mismatch");
     let tmp=stage.dir.join("image.tmp");
-    let mut cmd=crate::qemu_command::command(&exe)?;
-    // Single coroutine keeps the bounded single-block DDR cache effective.
-    cmd.args(["convert","-p","-m","1","-f","raw","-O",format.driver(),"-o",format.options(fixed)]);
-    crate::stream_nbd::run(image,size,&mut cmd,&[tmp.as_os_str()]).context("streamed conversion failed; no final image published")?;
-    #[cfg(windows)] let result=normalize_output(&tmp,parent,out_guard.disk)?;
-    #[cfg(not(windows))] let result=crate::image_guard::open(&tmp,true)?;
-    check_size(&exe,&tmp,format,size)?;
-    println!("Comparing virtual image against original verified DDR (no RAW)...");
-    let mut cmd=crate::qemu_command::command(&exe)?;cmd.args(["compare","-p","-f","raw","-F",format.driver()]);
-    crate::stream_nbd::run(image,size,&mut cmd,&[tmp.as_os_str()]).context("streamed content comparison failed")?;
+    let mut prepared=None;
+    let mut attempted=false;
+    owner(&stage.dir,&mut |image| {
+        ensure!(!attempted,"conversion may only run once");
+        attempted=true;
+        let started=std::time::Instant::now();
+        let mut cmd=crate::qemu_command::command(&exe)?;
+        // Single coroutine keeps the bounded single-block DDR cache effective.
+        cmd.args(["convert","-p","-m","1","-f","raw","-O",format.driver(),"-o",format.options(fixed)]);
+        crate::stream_nbd::run(image,size,&mut cmd,&[tmp.as_os_str()]).context("streamed conversion failed; no final image published")?;
+        #[cfg(windows)] let result=normalize_output(&tmp,parent,out_guard.disk)?;
+        #[cfg(not(windows))] let result=crate::image_guard::open(&tmp,true)?;
+        check_size(&exe,&tmp,format,size)?;
+        println!("Comparing virtual image against retained source (no RAW)...");
+        let mut cmd=crate::qemu_command::command(&exe)?;cmd.args(["compare","-p","-f","raw","-F",format.driver()]);
+        crate::stream_nbd::run(image,size,&mut cmd,&[tmp.as_os_str()]).context("streamed content comparison failed")?;
 
-    #[cfg(windows)] ensure!(crate::win_storage::file_disk(&result)?==out_guard.disk,"virtual disk output ownership mismatch");
+        #[cfg(windows)] ensure!(crate::win_storage::file_disk(&result)?==out_guard.disk,"virtual disk output ownership mismatch");
 
+        println!("Conversion and comparison completed in {}",crate::engine::duration(started.elapsed()));
+        prepared=Some(result);
+        Ok(())
+    })?;
+    let result=prepared.context("source closed without a verified conversion")?;
+    #[cfg(windows)] ensure!(crate::win_storage::file_disk(&result)?==out_guard.disk,"output disk changed before publication");
     crate::image_guard::publish(&result,&tmp,&dest).context("publish verified image without overwriting existing file")?;
     println!("Virtual disk verified: {} ({size} logical bytes; no RAW)",dest.display());Ok(())
 }
@@ -419,6 +441,48 @@ mod tests{
     let mut f=File::create(&input).unwrap();
     crate::disk_image::write(&mut std::io::Cursor::new(&data),&mut f,data.len() as u64,512,&engine).unwrap();drop(f);
     let result=(||->Result<()>{
+        // Model the lifetime of the live composite without requesting VSS.
+        let path=stage.dir.join("live.vhdx");
+        let size=data.len() as u64;
+        for failure in ["source changed","snapshot cleanup failed"] {
+            let err=stream_transaction(&path,false,size,|dir,convert|{
+                convert(&mut std::io::Cursor::new(&data))?;
+                assert!(!dir.join("source.raw").exists() && !path.exists());
+                anyhow::bail!("{failure}")
+            }).unwrap_err();
+            assert_eq!(err.to_string(),failure);
+            assert!(!path.exists());
+        }
+        let short=stream_transaction(&path,false,size,|_,convert|{
+            convert(&mut std::io::Cursor::new(&data[..512]))
+        });
+        assert!(short.is_err() && !path.exists());
+        struct Changed(std::io::Cursor<Vec<u8>>,bool);
+        impl Seek for Changed {
+            fn seek(&mut self,p:SeekFrom)->std::io::Result<u64>{self.0.seek(p)}
+        }
+        impl Read for Changed {
+            fn read(&mut self,b:&mut [u8])->std::io::Result<usize>{
+                let n=self.0.read(b)?;
+                if self.1 { b[..n].iter_mut().for_each(|v| *v ^= 0xff); }
+                if self.0.position()==self.0.get_ref().len() as u64 { self.1=true; }
+                Ok(n)
+            }
+        }
+        let mismatch=stream_transaction(&path,false,size,|_,convert|{
+            convert(&mut Changed(std::io::Cursor::new(data.clone()),false))
+        }).unwrap_err();
+        assert!(mismatch.to_string().contains("comparison failed"),"{mismatch:#}");
+        assert!(!path.exists());
+        let collision=stream_transaction(&path,false,size,|_,convert|{
+            convert(&mut std::io::Cursor::new(&data))?;
+            fs::write(&path,b"other process")?;
+            Ok(())
+        });
+        assert!(collision.is_err());
+        assert_eq!(fs::read(&path)?,b"other process");
+        fs::remove_file(&path)?;
+        assert_eq!(fs::read_dir(&stage.dir)?.count(),1,"temporary output leaked");
         for name in ["test.vhdx","test.vhd"]{
             let path=stage.dir.join(name);
             export(&input,&path,false,&engine)?;

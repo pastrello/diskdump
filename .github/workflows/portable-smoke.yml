@@ -2,7 +2,7 @@ name: Full portable lab package
 on:
   workflow_dispatch:
   push:
-    branches: [feat/portable-native-mount]
+    branches: [feat/portable-native-mount, feat/0.4.3-capture-expansion]
     paths:
       - 'scripts/package-full.sh'
       - 'scripts/collect-qemu-sources.sh'

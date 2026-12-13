@@ -83,3 +83,5 @@ Default DDR v2/v3 export and Windows DDR mount with --output now stream the veri
 2026-12-12 consolidation completed at cc0ddb0. Native provider dry-run passed. Lite draft prepared. See Issue #4 for distribution decisions. Next development branch feat/0.4.3-capture-expansion contains the audited fixes.
 
 2026-12-13: 0.4.3 also includes self-contained DDR block indexing and selective NTFS recovery (partitions, ls, single-file cp). Preserve full verification and legacy readers. See docs/PLAN-043.md.
+
+0.4.3 step 1: direct live VHD/VHDX streaming implemented, synthetic validation passed, Windows VM acceptance pending. Next: indexed DDR design and selective recovery per docs/PLAN-043.md.

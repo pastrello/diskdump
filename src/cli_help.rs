@@ -33,7 +33,7 @@ NOTES
   then known Windows installation directories. Trust the portable folder.
   Local Windows full package builder: scripts/package-full.sh (MSYS2 UCRT64).
   DDR export streams directly by default; only the final-format image needs space.
-  --staging-dir or --keep-raw selects legacy RAW staging; live dump still stages RAW.
+  --staging-dir or --keep-raw selects legacy RAW staging; live dump streams unless --stage-raw is selected.
   Fixed VHD uses its full logical capacity. VHDX dynamic is not filesystem shrink.
   Windows native mounting only; use an isolated VM if disk identifiers collide.
   Do not copy qemu-img alone without required runtime DLLs.

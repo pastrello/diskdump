@@ -223,7 +223,7 @@ mod win {
             let mut composite=Composite{pos:0,size:s.size,regions,ntfs:spec.ntfs,shadow,map,source_read:0};
             operation(&mut composite)?;
             check_handle(&src,s)?;
-            println!("NTFS source bytes read: {}; skipped: {}",composite.source_read,spec.ntfs.1.saturating_sub(composite.source_read));
+            println!("NTFS source bytes read across all passes: {}",composite.source_read);
             ensure!(hot_spec(&mut src,s)?==spec && read_at(&mut src,spec.efi.0,spec.efi.1 as usize)?==efi,"source GPT or EFI changed during clone; do not boot target");
             Ok(())
         })
@@ -276,7 +276,7 @@ mod win {
     fn plain_path(path:&std::path::Path)->Result<std::path::PathBuf>{
         crate::win_storage::plain_path(path)
     }
-    pub(super) fn backup_virtual(source:&str,dest:&std::path::Path,fixed:bool)->Result<()>{
+    pub(super) fn backup_virtual(source:&str,dest:&std::path::Path,fixed:bool,stage_raw:bool)->Result<()>{
         let n=crate::disk_number(source)?;let s=info(n)?;
         crate::virtual_disk::Format::from_path(dest).context("invalid virtual disk extension")?.validate(s.size)?;
         ensure!(s.boot && s.system && !s.offline && s.style=="GPT" && s.parts==3 && s.sector==512,"requires supported running GPT system disk");
@@ -288,6 +288,19 @@ mod win {
         let mut src=open(n,false)?;check_handle(&src,&s)?;
         layout(&mut src,s.size,s.size,s.sector)?;let spec=hot_spec(&mut src,&s)?;
         ensure!(info(n)?==s,"source changed");
+        if !stage_raw {
+            return crate::virtual_disk::stream_transaction(dest,fixed,s.size,|dir,convert|{
+                let stage=crate::win_storage::archive_directory(dir)?;
+                ensure!(stage.disk==archive_disk && info(archive_disk)?==archive_guard,"output disk changed");
+                with_composite(src,&s,spec,true,|composite|{
+                    ensure!(info(archive_disk)?==archive_guard,"output disk changed before conversion");
+                    layout(composite,s.size,s.size,s.sector)?;
+                    convert(composite)
+                })?;
+                ensure!(info(n)?==s && info(archive_disk)?==archive_guard,"disk identity changed before publication");
+                Ok(())
+            });
+        }
         crate::virtual_disk::produce(dest,fixed,|raw|{
             let stage=crate::win_storage::archive_directory(raw.parent().context("missing staging directory")?)?;
             ensure!(stage.disk==archive_disk && info(archive_disk)?==archive_guard,"staging disk changed");
@@ -459,7 +472,7 @@ pub fn restore(image:&std::path::Path,target:&str,dry:bool,overwrite:bool,prepar
  #[cfg(not(windows))] {let _=(image,target,dry,overwrite,prepare,confirm,engine);anyhow::bail!("physical restore requires Windows")}
 }
 
-pub fn backup_virtual(source:&str,dest:&std::path::Path,fixed:bool)->Result<()>{
- #[cfg(windows)] {win::backup_virtual(source,dest,fixed)}
- #[cfg(not(windows))] {let _=(source,dest,fixed);anyhow::bail!("online virtual disk capture requires Windows")}
+pub fn backup_virtual(source:&str,dest:&std::path::Path,fixed:bool,stage_raw:bool)->Result<()>{
+ #[cfg(windows)] {win::backup_virtual(source,dest,fixed,stage_raw)}
+ #[cfg(not(windows))] {let _=(source,dest,fixed,stage_raw);anyhow::bail!("online virtual disk capture requires Windows")}
 }
