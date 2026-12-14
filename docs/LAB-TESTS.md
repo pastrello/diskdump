@@ -106,3 +106,9 @@ Operator reported exit 0. captura-diag.txt shows QEMU 11.1.0 (v11.1.0-12130-ge47
 ### 2026-12-13 — direct fixed VHD, Windows operator test
 
 captura-vhd.txt reports QEMU 11.1.4, 80 GiB GPT source, 66,219,511,808 NTFS bytes allocated in the snapshot, 132,441,161,728 NTFS bytes read across passes. The first pass was indexed, 1 MiB blocks rechecked and QEMU reported identical images. Attribute normalization passed. Conversion and comparison took 22m24s. PowerShell wrapped a cleanup progress message as NativeCommandError, then exact snapshot removal and VSS success were logged before H:\windows-direct-043.vhd was published without RAW. The transcript does not independently identify the QEMU path, executable hash or exit code. Two successful diagnostic captures across different formats and QEMU versions do not isolate the prior mismatch. Independent boot remains pending.
+
+### 2026-12-14 — DDR v4 synthetic Windows CLI test (74a01e7)
+
+Local release, synthetic 4 GiB MBR disk with ntfs 0.4.0 testfs1 in the first 4 MiB block and 1,023 zero blocks. Reindex increased archive size from 175,869 to 216,877 bytes. Three alternating root ls runs including process startup with redirected output took 821/694/703 ms on v3 and 26/29/23 ms on v4. No cache control. The mostly empty fixture measures scan avoidance and does not predict real backup latency.
+
+Two separate synthetic v4 copies retained only the committed data through DDR4DONE or had one bit flipped in the index digest. Each warned and required full sequential verification. All four variants returned exit code 0 and identical listing SHA-256 001075B664D30457C05115655603B02B12A3A0D2BC5A90F271A80B5056A6A241. No physical disks or snapshots used. Real v4 lab validation remains pending.
