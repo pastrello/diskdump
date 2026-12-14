@@ -116,3 +116,7 @@ Two separate synthetic v4 copies retained only the committed data through DDR4DO
 ### 2026-12-14 — Windows operator acceptance of DDR v4 selective recovery
 
 The operator reported all three requested tests passed with an existing v3 backup. The procedure used reindex to create a separate v4 archive, ls on /Users and cp of /Windows/System32/drivers/etc/hosts. No timings, transcript or independent file hash comparison were supplied. This covers conversion and selective recovery only. Direct v4 capture, full restore and isolated boot remain separate lab tests.
+
+### 2026-12-14 — Selective read closure on synthetic archives
+
+Local Windows diskdump-ddr4.exe ran verify, partitions, ls / and cp /1000-bytes-file on each of the four 4 GiB fixtures described above (v3, v4, v4 without index and v4 with damaged index digest). All 16 commands exited successfully. Each extracted file matched ASCII 12345 repeated 200 times and SHA-256 E987DDBA8F237D56608B83DB03B7E80E2FFDF2970CD4498910C8D20DC4D59BB1. This closes selective reading only. The damaged fixture had intact data records.
