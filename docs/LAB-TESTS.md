@@ -112,3 +112,7 @@ captura-vhd.txt reports QEMU 11.1.4, 80 GiB GPT source, 66,219,511,808 NTFS byte
 Local release, synthetic 4 GiB MBR disk with ntfs 0.4.0 testfs1 in the first 4 MiB block and 1,023 zero blocks. Reindex increased archive size from 175,869 to 216,877 bytes. Three alternating root ls runs including process startup with redirected output took 821/694/703 ms on v3 and 26/29/23 ms on v4. No cache control. The mostly empty fixture measures scan avoidance and does not predict real backup latency.
 
 Two separate synthetic v4 copies retained only the committed data through DDR4DONE or had one bit flipped in the index digest. Each warned and required full sequential verification. All four variants returned exit code 0 and identical listing SHA-256 001075B664D30457C05115655603B02B12A3A0D2BC5A90F271A80B5056A6A241. No physical disks or snapshots used. Real v4 lab validation remains pending.
+
+### 2026-12-14 — Windows operator acceptance of DDR v4 selective recovery
+
+The operator reported all three requested tests passed with an existing v3 backup. The procedure used reindex to create a separate v4 archive, ls on /Users and cp of /Windows/System32/drivers/etc/hosts. No timings, transcript or independent file hash comparison were supplied. This covers conversion and selective recovery only. Direct v4 capture, full restore and isolated boot remain separate lab tests.
