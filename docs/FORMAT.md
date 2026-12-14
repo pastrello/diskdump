@@ -8,3 +8,7 @@ Magic DDR00002, followed by four little-endian u64 fields: logical volume bytes,
 Magic DDR00003, then little-endian u64 disk length and u64 logical sector size (currently 512). Sequential 4 MiB logical records use the v1 record encoding; the final record may be shorter. Final 32-byte BLAKE3 covers the 24-byte header and all reconstructed disk bytes; EOF is mandatory. No persistent index: full verification constructs transient offsets and retains block hashes for seekable reads. Whole-disk layout is validated separately before physical restoration. Legacy v1/v2 cannot be used for bare-metal restoration.
 
 The recovery audit fix delays this final digest until post-capture EFI/GPT consistency checks and owned VSS cleanup succeed. Files without the digest are invalid and cannot be resumed or restored. This is compatible with existing v3 readers; older complete archives need their successful capture logs as evidence of those checks. A digest detects corruption, not malicious rewriting or application consistency. Require successful capture, verification and independent recovery/boot validation.
+
+## DDR v4 whole disk (development)
+
+See [the v4 format and recovery contract](DDR4-DRAFT.md). V3 inline records retained. New v4 commitment and redundant index. Older binaries cannot read v4.

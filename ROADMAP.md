@@ -86,3 +86,5 @@ Default DDR v2/v3 export and Windows DDR mount with --output now stream the veri
 
 0.4.3 step 1: direct live VHD/VHDX streaming implemented, synthetic validation passed, Windows VM acceptance pending. Next: indexed DDR design and selective recovery per docs/PLAN-043.md.
 2026-12-14: DDR v2/v3 NTFS browsing and individual extraction now take priority. XCP-ng import and boot testing paused. DDR v4 remains a proposal.
+
+2026-12-14: Redundant v4 index, sequential fallback and reindex implemented for whole disks. Prioritize real-archive extraction and timing before recursive copy. XCP-ng import remains paused.

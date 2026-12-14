@@ -28,11 +28,14 @@ const BLOCK: usize = 4 * 1024 * 1024;
 struct Cli { #[command(subcommand)] cmd: Command }
 #[derive(Subcommand)]
 enum Command {
-    /// List partitions in a fully verified DDR v2/v3 archive
+    /// Copy verified DDR v3/v4 into a new indexed v4 without recompression
+    #[command(visible_alias="upgrade")]
+    Reindex { image:PathBuf, destination:PathBuf, #[arg(long,default_value_t=0)] threads:usize },
+    /// List DDR partitions (v4 checks index and accessed blocks)
     Partitions { image:PathBuf },
-    /// List an NTFS directory in a verified DDR without mounting
+    /// List an NTFS directory without mounting (v4 checks accessed blocks)
     Ls { image:PathBuf, #[arg(default_value="/")] path:String, #[arg(long)] partition:Option<usize> },
-    /// Extract one NTFS file to a new local filename without overwriting
+    /// Extract one NTFS file without overwriting (v4 checks accessed blocks)
     Cp { image:PathBuf, path:String, destination:PathBuf, #[arg(long)] partition:Option<usize> },
     /// Create a DDR backup or a virtual disk image
     #[command(after_help=r#"Examples:
@@ -69,7 +72,7 @@ Virtual output streams via qemu-img. Use --stage-raw for legacy staging. See hel
     /// Export a verified DDR v2 volume or v3 disk to VHD/VHDX
     #[command(after_help="Examples:\n  diskdump export backup.ddr backup.vhdx\n  diskdump export backup.ddr azure.vhd --fixed\nDDR v2 exports a data-only NTFS partition, not a bootable system.\nRequires qemu-img. Default: stream verified DDR directly, no RAW file. Use --staging-dir or --keep-raw for legacy staging. See help qemu.")]
     Export {
-        /// Input DDR v2/v3 archive
+        /// Input DDR v2/v3/v4 archive
         image:PathBuf,
         /// New .vhd or .vhdx file; never overwrites
         destination:PathBuf,
@@ -93,7 +96,7 @@ Linux direct DDR: diskdump mount backup.ddr --readonly --socket-dir /tmp/ddr-ses
 Connect nbd-client from another terminal; disconnect before stopping. No QEMU needed.
 If Windows reports a duplicate disk ID, use an isolated VM; never force online."#)]
     Mount {
-        /// VHD/VHDX file, DDR v2/v3 with --output, or Linux DDR with --socket-dir
+        /// VHD/VHDX file, DDR v2/v3/v4 with --output, or Linux DDR with --socket-dir
         image:PathBuf,
         /// Explicitly request read-only attachment (required)
         #[arg(long)] readonly:bool,
@@ -149,7 +152,7 @@ If Windows reports a duplicate disk ID, use an isolated VM; never force online."
     /// Display DDR version, sizes and full verification result
     Info { #[arg(help="Input DDR archive")] image: PathBuf },
     /// Restore a DDR archive to RAW or a supported disposable Windows disk
-    #[command(after_help="Examples:\n  diskdump restore backup.ddr restored.img --sparse\n  diskdump restore full.ddr disk3 --overwrite --prepare-target --dry-run\n  Repeat without --dry-run and add --confirm TOKEN from that plan.\nPhysical restore requires DDR v3, equal/larger destination, elevation and explicit confirmation.\nWARNING: confirmed disk restore destroys destination data.")]
+    #[command(after_help="Examples:\n  diskdump restore backup.ddr restored.img --sparse\n  diskdump restore full.ddr disk3 --overwrite --prepare-target --dry-run\n  Repeat without --dry-run and add --confirm TOKEN from that plan.\nPhysical restore requires DDR v3/v4, equal/larger destination, elevation and explicit confirmation.\nWARNING: confirmed disk restore destroys destination data.")]
     Restore {
         #[arg(help="Input DDR archive")] image: PathBuf,
         #[arg(help="New RAW file, or disposable Windows diskN for DDR v3")] destination: PathBuf,
@@ -259,7 +262,7 @@ fn scan_with(r:&mut (impl Read+Send),mut out:Option<&mut dyn Write>,engine:&engi
 fn verify_file(image:&Path,threads:usize)->Result<()>{
     let f=input(image)?;let stored=f.metadata()?.len();
     let mut reader=BufReader::new(f);let engine=engine::Engine::new(3,threads)?;
-    if disk_image::is_disk(&mut reader)?{let mut img=disk_image::DiskImage::open(reader,&engine)?;let size=img.size;let sector=img.sector;clone::layout(&mut img,size,size,sector)?;println!("DDR v3 whole disk; logical bytes: {size}; archive bytes: {stored}; verified");return Ok(());}
+    if disk_image::is_disk(&mut reader)?{let mut img=disk_image::DiskImage::open(reader,&engine)?;let size=img.size;let sector=img.sector;clone::layout(&mut img,size,size,sector)?;println!("DDR whole disk; logical bytes: {size}; archive bytes: {stored}; verified");return Ok(());}
     let v2=is_v2(&mut reader)?;
     let size=if v2{smart::scan_with(&mut reader,None,None,&engine)?}else{scan_with(&mut reader,None,&engine)?};
     println!("DDR v{} experimental; logical bytes: {size}; archive bytes: {stored}; verified",if v2{2}else{1});Ok(())
@@ -267,6 +270,7 @@ fn verify_file(image:&Path,threads:usize)->Result<()>{
 fn disk_arg(p:&Path)->Option<&str>{let s=p.to_str()?;let d=s.strip_prefix("disk")?;if !d.is_empty() && d.bytes().all(|b|b.is_ascii_digit()){Some(s)}else{None}}
 fn main() -> Result<()> {
     match Cli::parse().cmd {
+        Command::Reindex{image,destination,threads}=>disk_image::reindex(&image,&destination,&engine::Engine::new(3,threads)?),
         Command::Partitions{image}=>recover::run(&image,None,None,None),
         Command::Ls{image,path,partition}=>recover::run(&image,partition,Some(&path),None),
         Command::Cp{image,path,destination,partition}=>recover::run(&image,partition,Some(&path),Some(&destination)),
@@ -384,7 +388,7 @@ fn source_file(p: &Path, offline: bool) -> Result<(File,u64,bool)> {
 // Verify the complete archive before extracting a range; use the same open handle.
 fn read_range(image:&Path,offset:u64,length:u64,destination:&Path,fast:bool)->Result<()> {
     let mut f=BufReader::new(input(image)?);
-    if disk_image::is_disk(&mut f)?{ensure!(!fast,"DDR v3 requires full verification");let mut img=disk_image::DiskImage::open(f,&engine::Engine::new(3,0)?)?;ensure!(offset.checked_add(length).is_some_and(|end|end<=img.size),"range outside image");img.seek(SeekFrom::Start(offset))?;let mut w=BufWriter::new(output(destination)?);ensure!(std::io::copy(&mut img.take(length),&mut w)?==length,"short archive read");w.flush()?;w.get_ref().sync_all()?;return Ok(());}
+    if disk_image::is_disk(&mut f)?{ensure!(!fast,"Whole-disk DDR requires full verification");let mut img=disk_image::DiskImage::open(f,&engine::Engine::new(3,0)?)?;ensure!(offset.checked_add(length).is_some_and(|end|end<=img.size),"range outside image");img.seek(SeekFrom::Start(offset))?;let mut w=BufWriter::new(output(destination)?);ensure!(std::io::copy(&mut img.take(length),&mut w)?==length,"short archive read");w.flush()?;w.get_ref().sync_all()?;return Ok(());}
     if fast {ensure!(is_v2(&mut f)?,"fast indexed read requires DDR v2"); eprintln!("WARNING: indexed read checks selected block hashes only; run verify for full integrity.");let mut w=BufWriter::new(output(destination)?);smart::indexed_read(&mut f,offset,length,&mut w)?;w.flush()?;w.get_ref().sync_all()?;return Ok(());}
     if is_v2(&mut f)? {let size=smart::scan(&mut f,None,None)?; let end=offset.checked_add(length).context("range overflow")?; ensure!(end<=size,"range outside image"); f.seek(SeekFrom::Start(0))?; let mut w=BufWriter::new(output(destination)?); smart::scan(&mut f,Some(&mut w),Some((offset,end)))?; w.flush()?; w.get_ref().sync_all()?; return Ok(());}
     let size=scan(&mut f,None)?;

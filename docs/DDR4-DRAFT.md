@@ -1,51 +1,30 @@
-# Indexed whole-disk DDR proposal
+# DDR v4 — indexed whole-disk archives (experimental)
 
-Design only. No writer or reader is enabled. Keep v3 as the default and
-never append a new footer to an older archive. All integers are unsigned
-little endian. Hashes are 32-byte BLAKE3 outputs.
+This implementation supersedes the compact draft. The redundant index is optional for recovery. No sidecar is required. All integers are little endian. BLAKE3 digests are 32 bytes and do not authenticate an archive against malicious rewriting.
 
-## Candidate layout
+## Wire format
 
-1. Header (24 bytes). ASCII DDR00004, logical bytes (u64), sector bytes
-   (u64, initially 512). Require positive sector-aligned size. Derive N as
-   ceil(size / 4194304) and reject N above 4,000,000 before allocation.
-2. N payloads in logical order. Each contains one independent Zstandard
-   frame or zero bytes for a zero block. Logical lengths follow from geometry.
-3. N index entries in logical order. Each holds compressed length (u32,
-   at most 4194304 + 65536) and hash of the logical block including zeros.
-4. Footer (72 bytes). Full digest, index digest, ASCII DDR4DONE at exact EOF.
-   Full digest covers ASCII DDR4FULL followed by header and all logical bytes.
-   Index digest covers ASCII DDR4INDX followed by header, serialized entries
-   and full digest. These hashes detect corruption, not malicious rewriting.
+1. Header (24 bytes). ASCII DDR00004, logical byte length (u64) and sector size (u64). Require 512-byte sectors, aligned size of at least 128 sectors, and at most 4,000,000 blocks. N is ceil(logical size / 4194304).
+2. N independent v3-style records in logical order. A u32 stored length (maximum 4194304 + 65536), BLAKE3 of logical block bytes and the Zstandard payload. Length zero represents logical zeros. The final logical block may be shorter.
+3. Data commitment. BLAKE3 of the v4 header followed by all uncompressed logical blocks, then ASCII DDR4DONE. Windows live capture writes this only after source checks and owned VSS cleanup succeed.
+4. Optional redundant index. N entries of absolute record offset (u64) followed by the logical block hash. Each offset points to the u32 stored length. The first offset is 24.
+5. Index footer. BLAKE3 of ASCII DDR4INDX, header, data digest, DDR4DONE and serialized entries in that order, then ASCII DDR4INDX at exact EOF.
 
-The index relocates the 36 bytes of metadata already held in each v3
-record. No duplicate hash or offset array on disk. A 1 TiB image has a
-9 MiB index and just 40 extra framing bytes over v3 for identical payloads.
-Tradeoff: a missing index prevents decoding, even sequentially. Incomplete
-archives must be rejected. Compare this design against retaining inline
-records for forensic salvage before freezing the format.
+Compared to v3 with identical encoded blocks, overhead is 40*N + 48 bytes (819248 bytes for 80 GiB). An intact archive locates its data commitment at EOF minus (80 + 40*N). Offsets and record spans are bounded before use.
 
-## Reader and writer contracts
+## Integrity and recovery
 
-Compute index start by checked subtraction of 72 and 36*N from file size.
-Scan the index once from a retained handle, reconstructing offsets by
-checked prefix sums from byte 24. Require final sum exactly at index start.
-Zero-length entries may share offsets. Reject malformed geometry, short
-reads, arithmetic errors, allocation failures and digest mismatch. Use
-bounded memory and record peak usage for the maximum supported geometry.
+Only partitions, ls and cp use the fast path. Verify the commitment marker, index digest and geometry, then check each accessed record boundary, inline hash and decoded bytes. This does not verify unused payloads. A failed block read is fatal. A malformed or absent index triggers sequential verification from the beginning. Actual I/O errors propagate.
 
-On demand, bound each frame to its indexed slice, require exact input
-consumption and decoded size, limit decoder window and verify its logical
-hash before exposing bytes. Cache only verified bytes. Report partial
-verification explicitly. Full verify decodes all blocks and checks the
-full digest. Retain mandatory full verification for capture readback,
-conversion, NBD export and physical restore plus per-block rechecks.
+Full verification rebuilds offsets from inline records, verifies every decoded block and the global digest, requires DDR4DONE and compares the redundant tail. A missing, partial or corrupt index produces a warning only after the data has been fully verified. Extra bytes beyond the maximum tail, an incomplete data commitment or damaged data fail. New capture and reindex require an intact index on readback. Restore, export and NBD still require full verification.
 
-Collect entries during capture. Withhold completion until source and
-EFI/GPT checks and exact VSS cleanup succeed. Flush, sync, verify the
-retained output fully and publish without replacement. No sidecar.
+## Commands
 
-Before implementation approval, benchmark cold and repeated reads against
-v3, test truncation at every boundary, changed geometry, forged lengths,
-reordering, zero runs, corrupt unused blocks, extra frames and trailing
-bytes. Keep independent v1/v2/v3 compatibility fixtures.
+    diskdump reindex backup-v3.ddr backup-v4.ddr
+    diskdump upgrade backup-v3.ddr backup-v4.ddr
+    diskdump reindex damaged-index.ddr repaired.ddr
+    diskdump verify backup-v4.ddr
+    diskdump ls backup-v4.ddr /Users
+    diskdump cp backup-v4.ddr /Windows/System32/drivers/etc/hosts hosts-copy.txt
+
+Upgrade is an alias. Use only one command per new destination. A full v3/v4 scan and layout check precede copying the encoded records. The temporary copy is flushed, reopened through its retained handle, fully verified and published without replacement. Allow space for another archive. Never repair the original in place. Older releases cannot read v4. DDR v1 and v2 are not upgrade inputs. Their existing readers are unchanged.

@@ -77,9 +77,9 @@ pub fn run(
     let engine = crate::engine::Engine::new(3, 0)?;
     let whole = crate::disk_image::is_disk(&mut input)?;
     let mut disk = if whole {
-        crate::disk_image::DiskImage::open(input, &engine)?
+        crate::disk_image::DiskImage::browse(input, &engine)?
     } else {
-        ensure!(crate::is_v2(&mut input)?, "requires DDR v2 or v3");
+        ensure!(crate::is_v2(&mut input)?, "requires DDR v2, v3 or v4");
         crate::disk_image::DiskImage::open_volume(input, &engine)?
     };
     let size = disk.size;
@@ -323,6 +323,28 @@ mod tests {
             }
             assert!(run(&image, None, Some("sparse-file"), Some(&out)).is_err());
             assert!(!out.exists());
+            if whole {
+                let upgraded = image.with_extension(format!("{kind}.v4"));
+                let before = fs::read(&image)?;
+                crate::disk_image::reindex(&image, &upgraded, &engine)?;
+                assert_eq!(fs::read(&image)?, before);
+                let mut v4 = fs::read(&upgraded)?;
+                assert_eq!(&before[24..before.len() - 32], &v4[24..before.len() - 32]);
+                assert!(crate::disk_image::reindex(&image, &upgraded, &engine).is_err());
+                for broken in [false, true] {
+                    if broken {
+                        *v4.last_mut().unwrap() ^= 1;
+                        fs::write(&upgraded, &v4)?;
+                    }
+                    run(&upgraded, None, Some("1000-bytes-file"), Some(&out))?;
+                    assert_eq!(fs::read(&out)?, b"12345".repeat(200));
+                    fs::remove_file(&out)?;
+                }
+                let repaired = image.with_extension(format!("{kind}.repaired"));
+                crate::disk_image::reindex(&upgraded, &repaired, &engine)?;
+                *v4.last_mut().unwrap() ^= 1;
+                assert_eq!(fs::read(repaired)?, v4);
+            }
             let mut corrupted = fs::read(&image)?;
             *corrupted.last_mut().unwrap() ^= 1;
             fs::write(&image, corrupted)?;

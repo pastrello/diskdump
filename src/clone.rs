@@ -341,13 +341,13 @@ mod win {
         ensure!(crate::win_storage::file_disk(w.get_ref())?==archive_disk && info(archive_disk)?==archive_guard,"archive disk changed during capture");
         // with_composite includes the post-capture EFI/GPT check and VSS cleanup.
         // Until both succeed the file has no final digest and is not restorable.
-        w.write_all(digest.context("missing capture digest")?.as_bytes())?;
+        digest.context("missing capture digest")?.finish(&mut w)?;
         w.flush()?;w.get_ref().sync_all()?;
         let mut file=w.into_inner().map_err(|e|e.into_error())?;
         file.seek(SeekFrom::Start(0))?;
         let mut image=crate::disk_image::DiskImage::open(std::io::BufReader::new(file),engine)?;
-        layout(&mut image,s.size,s.size,s.sector)?;
-        println!("Whole-disk DDR v3 verified: {}",display_dest.display());Ok(())
+        ensure!(image.indexed,"new DDR v4 index failed readback");layout(&mut image,s.size,s.size,s.sector)?;
+        println!("Whole-disk DDR v4 verified: {}",display_dest.display());Ok(())
     }
     pub(super) fn restore(image:&std::path::Path,target:&str,dry:bool,overwrite:bool,prepare:bool,confirm:Option<&str>,engine:&crate::engine::Engine)->Result<()>{
         let n=crate::disk_number(target)?;let t=info(n)?;

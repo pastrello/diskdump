@@ -77,10 +77,14 @@ For supported Windows GPT system disks, dump to VHDX/VHD with --online --smart n
 
 ## Selective NTFS recovery (0.4.3 development)
 
-Use a trusted local DDR v2 volume or DDR v3 disk. No QEMU, driver, snapshot or virtual disk is needed. Every invocation verifies the entire archive before browsing. Use a separate argument for the path inside the backup.
+Use a trusted local DDR v2 volume or DDR v3/v4 disk. No QEMU, driver, snapshot or virtual disk is needed. V2 and v3 verify the entire archive before browsing. V4 checks its index and accessed blocks. Run verify for a full scan. Use a separate argument for the path inside the backup.
 
     diskdump partitions backup.ddr
     diskdump ls backup.ddr /Users
     diskdump cp backup.ddr /Windows/System32/drivers/etc/hosts recovered-hosts.txt
 
 Add --partition 3 to ls or cp to select partition 3 when there are multiple NTFS volumes. V2 uses partition 1. The destination must be a new filename in an existing private local directory. Only the unnamed file contents are recovered, without ACLs, alternate streams or timestamps. No recursive copy, reparse traversal, EFS, compressed, sparse or partially initialized files. Treat extracted files as untrusted. The archive digest checks integrity, not authorship.
+
+## Fast recovery in the 0.4.3 development build
+
+New Windows online whole-disk DDR captures use v4. Older binaries cannot read it. Keep legacy backups. Run **diskdump reindex old.ddr new.ddr** to upgrade a verified v3 or rebuild a v4 index in a new file without recompression. No in-place changes. Allow space for another backup. Missing or damaged v4 indexes trigger a warning and full sequential verification before recovery. See [DDR v4](docs/DDR4-DRAFT.md).
