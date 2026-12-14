@@ -74,3 +74,13 @@ Default DDR v2/v3 export and Windows DDR mount with --output now stream the veri
 ## 0.4.3 development branch — live Windows virtual capture
 
 For supported Windows GPT system disks, dump to VHDX/VHD with --online --smart now streams directly through local read-only NBD. Explicit --online requests VSS creation and requires operator consent. Use a separate disk and a trusted QEMU installation. Conversion and full comparison keep the snapshot alive longer, so monitor shadow storage. --stage-raw explicitly selects the previous sparse RAW route. No automatic fallback. See [validation plan](docs/PLAN-043.md).
+
+## Selective NTFS recovery (0.4.3 development)
+
+Use a trusted local DDR v2 volume or DDR v3 disk. No QEMU, driver, snapshot or virtual disk is needed. Every invocation verifies the entire archive before browsing. Use a separate argument for the path inside the backup.
+
+    diskdump partitions backup.ddr
+    diskdump ls backup.ddr /Users
+    diskdump cp backup.ddr /Windows/System32/drivers/etc/hosts recovered-hosts.txt
+
+Add --partition 3 to ls or cp to select partition 3 when there are multiple NTFS volumes. V2 uses partition 1. The destination must be a new filename in an existing private local directory. Only the unnamed file contents are recovered, without ACLs, alternate streams or timestamps. No recursive copy, reparse traversal, EFS, compressed, sparse or partially initialized files. Treat extracted files as untrusted. The archive digest checks integrity, not authorship.

@@ -21,6 +21,14 @@ jobs:
       - name: Install QEMU image utility for integration tests
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y qemu-utils
+      - name: Locate synthetic NTFS volume from locked dependency
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --locked --format-version 1 | ConvertFrom-Json
+          $manifest = ($meta.packages | Where-Object name -eq ntfs).manifest_path
+          $fixture = Join-Path (Split-Path $manifest) 'testdata/testfs1'
+          if (!(Test-Path -LiteralPath $fixture -PathType Leaf)) { throw 'Missing NTFS fixture' }
+          "DISKDUMP_NTFS_FIXTURE=$fixture" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - run: cargo test --locked
         env:
           DISKDUMP_TEST_QEMU: ${{ runner.os == 'Linux' && '1' || '' }}

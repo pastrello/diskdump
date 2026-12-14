@@ -25,3 +25,7 @@ Out of scope: native Windows DDR driver, EXT4 smart, actual shrink, QCOW2/VMDK, 
 ### Live capture lab acceptance
 
 After specific VSS consent in a disposable VM, record the exact executable hash, inventory and free space on both volumes. Use a new VHDX on a separate local disk. Record snapshot ID, phase timings, shadow usage, comparison, postchecks and exact cleanup before publication. Verify no source.raw was created. Compare with explicit --stage-raw in a separately authorized run. Test boot only in isolation with original detached. Never infer live validation from synthetic CI.
+
+## Priority change 2026-12-14
+
+Pause XCP-ng import and boot experiments. Deliver selective NTFS recovery on existing DDR v2/v3 before changing the writer or working on expansion. First validate partitions, ls and single-file cp against a real Windows archive. Measure the repeated full verification cost. Next consider a read-only session retaining the verified reader before changing the format.

@@ -1,3 +1,4 @@
+mod recover;
 mod pass_check;
 mod image_guard;
 mod qemu_command;
@@ -27,6 +28,12 @@ const BLOCK: usize = 4 * 1024 * 1024;
 struct Cli { #[command(subcommand)] cmd: Command }
 #[derive(Subcommand)]
 enum Command {
+    /// List partitions in a fully verified DDR v2/v3 archive
+    Partitions { image:PathBuf },
+    /// List an NTFS directory in a verified DDR without mounting
+    Ls { image:PathBuf, #[arg(default_value="/")] path:String, #[arg(long)] partition:Option<usize> },
+    /// Extract one NTFS file to a new local filename without overwriting
+    Cp { image:PathBuf, path:String, destination:PathBuf, #[arg(long)] partition:Option<usize> },
     /// Create a DDR backup or a virtual disk image
     #[command(after_help=r#"Examples:
   diskdump dump source.img backup.ddr
@@ -260,6 +267,9 @@ fn verify_file(image:&Path,threads:usize)->Result<()>{
 fn disk_arg(p:&Path)->Option<&str>{let s=p.to_str()?;let d=s.strip_prefix("disk")?;if !d.is_empty() && d.bytes().all(|b|b.is_ascii_digit()){Some(s)}else{None}}
 fn main() -> Result<()> {
     match Cli::parse().cmd {
+        Command::Partitions{image}=>recover::run(&image,None,None,None),
+        Command::Ls{image,path,partition}=>recover::run(&image,partition,Some(&path),None),
+        Command::Cp{image,path,destination,partition}=>recover::run(&image,partition,Some(&path),Some(&destination)),
         Command::List => list_disks(),
         Command::Qemu{check}=>{if check{virtual_disk::check_qemu()}else{println!("{}",cli_help::QEMU_GUIDE);Ok(())}},
         Command::Export{image,destination,fixed,threads,staging_dir,keep_raw}=>virtual_disk::export_with_options(&image,&destination,fixed,&engine::Engine::new(3,threads)?,staging_dir.as_deref(),keep_raw),

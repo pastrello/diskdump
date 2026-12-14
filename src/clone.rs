@@ -15,9 +15,10 @@ fn valid_header(b:&[u8])->Result<()>{
     ensure!(crc(&h)==stored,"GPT header CRC mismatch");Ok(())
 }
 fn fix_crc(b:&mut [u8]){let n=u32at(b,12) as usize;put32(b,16,0);let c=crc(&b[..n]);put32(b,16,c);}
-pub struct Layout {pub patches:Vec<(u64,Vec<u8>)>,pub kind:&'static str}
+pub struct Layout {pub partitions:Vec<(usize,u64,u64)>,pub patches:Vec<(u64,Vec<u8>)>,pub kind:&'static str}
 pub fn layout(r:&mut (impl Read+Seek),source:u64,target:u64,sector:u64)->Result<Layout>{
     ensure!(matches!(sector,512|4096) && source%sector==0 && target%sector==0 && source>=sector*128 && target>=source,"unsupported disk geometry or smaller target");
+    let mut partitions=Vec::new();
     let old_last=source/sector-1;let new_last=target/sector-1;
     let mut mbr=read_at(r,0,sector as usize)?;
     ensure!(mbr[510..512]==[0x55,0xaa],"missing MBR signature");
@@ -28,11 +29,11 @@ pub fn layout(r:&mut (impl Read+Seek),source:u64,target:u64,sector:u64)->Result<
         for i in 0..4{let p=446+i*16;let typ=mbr[p+4];let first=u32at(&mbr,p+8) as u64;let len=u32at(&mbr,p+12) as u64;
             if typ==0{ensure!(first==0 && len==0,"malformed empty MBR entry");continue;}
             ensure!(!matches!(typ,0x05|0x0f|0x85|0x42),"extended/dynamic MBR unsupported");
-            ensure!(first>0 && len>0 && first+len<=old_last+1,"MBR partition out of bounds");spans.push((first,first+len));
+            ensure!(first>0 && len>0 && first+len<=old_last+1,"MBR partition out of bounds");spans.push((first,first+len));partitions.push((i+1,first*sector,len*sector));
             println!("MBR partition {}: LBA {first}, sectors {len}, type {typ:02x}",i+1);
         }
         spans.sort_unstable();ensure!(!spans.is_empty() && spans.windows(2).all(|p|p[0].1<=p[1].0),"empty or overlapping MBR partitions");
-        return Ok(Layout{patches:vec![],kind:"MBR"});
+        return Ok(Layout{partitions,patches:vec![],kind:"MBR"});
     }
     ensure!(protective==1 && (0..4).all(|i|matches!(mbr[446+i*16+4],0|0xee)),"hybrid GPT unsupported");
     let mut primary=read_at(r,sector,sector as usize)?;
@@ -54,10 +55,10 @@ pub fn layout(r:&mut (impl Read+Seek),source:u64,target:u64,sector:u64)->Result<
         if e[..16].iter().all(|&v|v==0){continue;}
         ensure!(e[16..32].iter().any(|&v|v!=0) && ids.insert(e[16..32].to_vec()),"invalid or duplicate GPT partition ID");
         let a=u64at(e,32);let b=u64at(e,40);ensure!(a>=first && a<=b && b<=last,"GPT partition outside usable area");
-        spans.push((a,b));println!("GPT partition {}: LBA {a}..{b}",i+1);
+        spans.push((a,b));partitions.push((i+1,a*sector,(b-a+1)*sector));println!("GPT partition {}: LBA {a}..{b}",i+1);
     }
     spans.sort_unstable();ensure!(!spans.is_empty() && spans.windows(2).all(|p|p[0].1<p[1].0),"empty or overlapping GPT partitions");
-    if source==target{return Ok(Layout{patches:vec![],kind:"GPT"});}
+    if source==target{return Ok(Layout{partitions,patches:vec![],kind:"GPT"});}
     let new_table=new_last-table_sectors;
     ensure!(new_table>=old_last+1,"larger target must have enough room for nonoverlapping backup GPT");
     let new_usable=new_table-1;
@@ -66,7 +67,7 @@ pub fn layout(r:&mut (impl Read+Seek),source:u64,target:u64,sector:u64)->Result<
     let p=(0..4).find(|i|mbr[446+i*16+4]==0xee).unwrap();
     put32(&mut mbr,446+p*16+12,new_last.min(u32::MAX as u64) as u32);
     // Clear old backup GPT, only outside the source usable range.
-    Ok(Layout{kind:"GPT",patches:vec![(0,mbr),(sector,primary),(b_lba*sector,vec![0;(table_sectors*sector+sector) as usize]),(new_table*sector,table),(new_last*sector,backup)]})
+    Ok(Layout{partitions,kind:"GPT",patches:vec![(0,mbr),(sector,primary),(b_lba*sector,vec![0;(table_sectors*sector+sector) as usize]),(new_table*sector,table),(new_last*sector,backup)]})
 }
 pub fn transfer(src:&mut (impl Read+Seek+Send),dst:&mut (impl Read+Write+Seek),size:u64,target:u64,sector:u64,plan:&Layout)->Result<()>{
     let mut pos=0;let mut next=0;let mut hash=blake3::Hasher::new();
@@ -424,12 +425,13 @@ mod win {
     }
 }
 #[cfg(test)]
-mod tests{
+pub(crate) mod tests{
     use super::*;use std::io::Cursor;
-    fn gpt()->Vec<u8>{
-        let mut disk=vec![0u8;1024*1024];let last=disk.len() as u64/512-1;
+    fn gpt()->Vec<u8>{gpt_fixture(1024*1024,100)}
+    pub(crate) fn gpt_fixture(size:usize,end:u64)->Vec<u8>{
+        let mut disk=vec![0u8;size];let last=disk.len() as u64/512-1;
         disk[510]=0x55;disk[511]=0xaa;disk[450]=0xee;put32(&mut disk,454,1);put32(&mut disk,458,last as u32);
-        let mut table=vec![0;512];table[0]=1;table[16]=2;put64(&mut table,32,34);put64(&mut table,40,100);
+        let mut table=vec![0;512];table[0]=1;table[16]=2;put64(&mut table,32,34);put64(&mut table,40,end);
         disk[1024..1536].copy_from_slice(&table);
         let b=(last-1) as usize*512;disk[b..b+512].copy_from_slice(&table);
         for (cur,alt,tlba) in [(1,last,2),(last,1,last-1)]{
