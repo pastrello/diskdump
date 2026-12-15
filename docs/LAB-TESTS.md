@@ -129,3 +129,11 @@ Local Windows tests cover the pending writer, finalization, full reader and GPT 
 2. Obtain explicit authorization for the VM, VSS source and new archive path. Capture with dump --online --smart --level 3 --threads 8. Require successful owned snapshot cleanup, whole-disk DDR v4 verified message and zero exit status. Run standalone verify and partitions. Stop on errors or unexpected fallback.
 3. Refresh inventory with a dedicated disposable target distinct from source and archive. Check identities and geometry. Run restore with --dry-run and review the output. Keep the token private. Require separate explicit approval of the exact VM, target identity, operation and archive before any overwrite. Repeat dry-run after any change.
 4. Require full readback and target offline. Detach and boot only that target in an isolated VM with production networking disconnected. Record outcomes for each size tested. Never attach the restored system alongside the original for boot.
+
+### 2026-12-15 — Windows operator evidence for steps 1 and 2
+
+Inventory matched the expected binary hash. The operator captured an 85,899,345,920-byte GPT disk with online smart mode, Zstd level 3 and eight workers. The snapshot bitmap reported 69,433,929,728 allocated NTFS bytes. The backup phase took 11m03s. Removal of the owned snapshot was verified. ClientAccessible VSS did not coordinate application writers.
+
+The integrated data and index check took 4m55s. The dump completed in 16m31s with exit code 0. Standalone verify independently passed in 4m53s with exit code 0. The resulting windows-full-043-v4.ddr measured 36,007,487,954 bytes. Indexed partitions showed three GPT partitions with NTFS on partition 3. Indexed ls /Users returned entries without fallback. No physical restore or boot was reported for this archive.
+
+Commit 63c6c3e passed [CI](https://github.com/pastrello/diskdump/actions/runs/49570487617) on Windows (46 tests) and Linux (39 tests) and [Full portable smoke](https://github.com/pastrello/diskdump/actions/runs/49570487718) with QEMU 11.1.4.

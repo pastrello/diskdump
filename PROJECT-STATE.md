@@ -1,5 +1,7 @@
 # DiskDump — project state / Codex handoff
 
+2026-12-15 — Windows operator transcript confirms direct DDR v4 capture, verified VSS cleanup, two full integrity passes and indexed partitions and ls. See docs/LAB-TESTS.md. Next obtain fresh inventory after attaching a new disposable 80 GiB RAW disk. No restore target selected or authorized. Dry-run, separate approval, verified restore and isolated boot remain pending.
+
 2026-12-14 — DDR v4 selective reading cycle closed on feat/0.4.3-capture-expansion. Operator accepted reindex, ls and single-file cp. Local synthetic verification and extraction matched expected bytes with intact, missing and damaged indexes (see docs/LAB-TESTS.md). Real-file hash comparison and real timings were not reported. Direct v4 capture, restore and isolated boot remain open. Differential and incremental backups are future roadmap items only. No release change.
 
 Updated 2026-12-12. PRs #1, #2 and #3 merged in order. The 0.4.2 Lite draft targets cc0ddb0. See docs/RELEASE-042.md and Issue #4 for current evidence. Older freeze and pending-test notes below are historical. The project license is unspecified. Full redistribution remains on hold.

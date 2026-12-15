@@ -1,8 +1,8 @@
 # Roadmap
 
-## Current priorities (2026-12-14)
+## Current priorities (2026-12-15)
 
-- **0.4.3 selective DDR v4 reading complete.** The operator accepted v3 conversion, NTFS listing and single-file extraction. Synthetic tests cover index loss and corruption. See [lab evidence](docs/LAB-TESTS.md). Direct v4 capture, whole-disk restore and isolated boot remain separate validation work.
+- **0.4.3 DDR v4 reading and direct capture validated in the Windows lab.** The operator accepted v3 conversion, NTFS listing and single-file extraction. Synthetic tests cover index loss and corruption. Direct capture and standalone verification passed. Next validate whole-disk restore and isolated boot. See [lab evidence](docs/LAB-TESTS.md).
 - **Future work — differential and incremental backups from a full DDR.** No release assigned. Start with a read-only `diff` between verified, compatible archives. Measure changed 4 MiB blocks, transitions to zero and estimated compressed delta size before considering smaller blocks. Measure source scan time separately from storage savings.
 - Prototype a differential against an immutable full using synthetic files first. Bind parents by digest, record zero overrides explicitly and verify the reconstructed logical image. Share one reader across browsing, extraction, consolidation to a new independent full and eventual restore. Preserve sequential recovery without the optional index.
 - Only then evaluate bounded incremental chains and live capture. Reject missing, incompatible, cyclic or damaged dependencies. Require full verification before destructive restore. Never modify or automatically prune ancestors. Keep the existing v4 full independently readable.
