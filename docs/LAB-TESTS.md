@@ -120,3 +120,12 @@ The operator reported all three requested tests passed with an existing v3 backu
 ### 2026-12-14 — Selective read closure on synthetic archives
 
 Local Windows diskdump-ddr4.exe ran verify, partitions, ls / and cp /1000-bytes-file on each of the four 4 GiB fixtures described above (v3, v4, v4 without index and v4 with damaged index digest). All 16 commands exited successfully. Each extracted file matched ASCII 12345 repeated 200 times and SHA-256 E987DDBA8F237D56608B83DB03B7E80E2FFDF2970CD4498910C8D20DC4D59BB1. This closes selective reading only. The damaged fixture had intact data records.
+
+### 2026-12-15 — Direct DDR v4 recovery cycle (open)
+
+Local Windows tests cover the pending writer, finalization, full reader and GPT transfer to equal and double-sized memory targets prefilled with nonzero bytes. The same transfers pass after index damage or removal. A damaged record without an index fails before transfer. This does not exercise Windows raw handles, VSS or boot.
+
+1. In the disposable Windows VM use the existing diskdump-ddr4.exe (SHA-256 02CF1A96BB5C4A91B5519D6BCA46CEB2467B3756A5D663E0F5304EE9DF5FD053). Run scripts/lab-inventory.ps1 with -DiskDump pointing to this binary. Keep logs out of Git. Confirm machine, source identity, backup volume mapping, space and unused output name. Do not infer current disk numbers from prior runs.
+2. Obtain explicit authorization for the VM, VSS source and new archive path. Capture with dump --online --smart --level 3 --threads 8. Require successful owned snapshot cleanup, whole-disk DDR v4 verified message and zero exit status. Run standalone verify and partitions. Stop on errors or unexpected fallback.
+3. Refresh inventory with a dedicated disposable target distinct from source and archive. Check identities and geometry. Run restore with --dry-run and review the output. Keep the token private. Require separate explicit approval of the exact VM, target identity, operation and archive before any overwrite. Repeat dry-run after any change.
+4. Require full readback and target offline. Detach and boot only that target in an isolated VM with production networking disconnected. Record outcomes for each size tested. Never attach the restored system alongside the original for boot.

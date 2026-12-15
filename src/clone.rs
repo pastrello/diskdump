@@ -452,13 +452,41 @@ pub(crate) mod tests{
         let bytes=gpt();let size=bytes.len() as u64;
         let engine=crate::engine::Engine::new(3,2).unwrap();let mut archive=Vec::new();
         crate::disk_image::write(&mut Cursor::new(&bytes),&mut archive,size,512,&engine).unwrap();
+        check_recovery(&bytes,&archive,&engine,false);
+    }
+    #[test]
+    fn ddr_v4_recovery_with_and_without_index() {
+        let bytes = gpt();
+        let mut archive = Vec::new();
+        let engine = crate::engine::Engine::new(3, 2).unwrap();
+        let pending = crate::disk_image::write_pending(
+            &mut Cursor::new(&bytes), &mut archive, bytes.len() as u64, 512, &engine,
+        ).unwrap();
+        let records_end = archive.len();
+        pending.finish(&mut archive).unwrap();
+        check_recovery(&bytes, &archive, &engine, true);
+
+        // Keep the global digest and DDR4DONE while damaging only the index.
+        let index_start = records_end + 32 + 8;
+        archive[index_start] ^= 1;
+        check_recovery(&bytes, &archive, &engine, false);
+        archive.truncate(index_start);
+        check_recovery(&bytes, &archive, &engine, false);
+
+        // An absent index must never mask damaged data.
+        archive[records_end - 1] ^= 1;
+        assert!(crate::disk_image::DiskImage::open(Cursor::new(&archive), &engine).is_err());
+    }
+    fn check_recovery(bytes: &[u8], archive: &[u8], engine: &crate::engine::Engine, indexed: bool) {
+        let size = bytes.len() as u64;
         for target in [size,size*2]{
-            let mut image=crate::disk_image::DiskImage::open(Cursor::new(&archive),&engine).unwrap();
+            let mut image=crate::disk_image::DiskImage::open(Cursor::new(archive),engine).unwrap();
+            assert_eq!(image.indexed, indexed);
             let plan=layout(&mut image,size,target,512).unwrap();
             let mut dst=Cursor::new(vec![0xa5;target as usize]);
             transfer(&mut image,&mut dst,size,target,512,&plan).unwrap();
             assert_eq!(&dst.get_ref()[34*512..35*512],&[42;512]);
-            if target==size{assert_eq!(dst.get_ref(),&bytes);}
+            if target==size{assert_eq!(dst.get_ref(),bytes);}
             else{assert!(dst.get_ref()[size as usize..target as usize-1024].iter().all(|&b|b==0));}
         }
     }
