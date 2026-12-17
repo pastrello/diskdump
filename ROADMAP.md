@@ -2,7 +2,7 @@
 
 ## Current priorities (2026-12-17)
 
-- **0.4.3 DDR v4 Windows lab.** Direct capture, verification and selective recovery passed. The operator reported successful same-size recovery and Windows boot in a VM. Confirm isolation details before closing the boot checklist. Larger-target v4 restoration and degraded-index recovery have synthetic coverage. See [lab evidence](docs/LAB-TESTS.md).
+- **0.4.3 DDR v4 Windows lab.** Direct capture, verification and selective recovery passed. The operator reported successful same-size recovery and Windows boot in a VM. Operator confirmed the restored disk was the only disk and the VM was isolated from production. Larger-target v4 restoration and degraded-index recovery have synthetic coverage. See [lab evidence](docs/LAB-TESTS.md).
 - **Future work — differential and incremental backups from a full DDR.** No release assigned. Start with a read-only `diff` between verified, compatible archives. Measure changed 4 MiB blocks, transitions to zero and estimated compressed delta size before considering smaller blocks. Measure source scan time separately from storage savings.
 - Prototype a differential against an immutable full using synthetic files first. Bind parents by digest, record zero overrides explicitly and verify the reconstructed logical image. Share one reader across browsing, extraction, consolidation to a new independent full and eventual restore. Preserve sequential recovery without the optional index.
 - Only then evaluate bounded incremental chains and live capture. Reject missing, incompatible, cyclic or damaged dependencies. Require full verification before destructive restore. Never modify or automatically prune ancestors. Keep the existing v4 full independently readable.
@@ -97,3 +97,5 @@ Default DDR v2/v3 export and Windows DDR mount with --output now stream the veri
 2026-12-14: DDR v2/v3 NTFS browsing and individual extraction now take priority. XCP-ng import and boot testing paused. DDR v4 remains a proposal.
 
 2026-12-14: Redundant v4 index, sequential fallback and reindex implemented for whole disks. Prioritize real-archive extraction and timing before recursive copy. XCP-ng import remains paused.
+
+2026-12-17 — Smaller disk migration started with plan-ddr geometry only. Next validate GPT roles and NTFS provider feasibility on isolated staging. No smaller disk writes enabled.

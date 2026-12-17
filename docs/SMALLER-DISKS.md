@@ -1,8 +1,8 @@
-# Shared smaller-disk reconstruction — design, not implemented
+# Shared smaller-disk reconstruction — geometry prototype
 
 ## Decision
 
-Keep one transformation/reconstruction path for direct clone and DDR restore. Both provide a seekable logical disk: the composite snapshot source or verified DDR v3 reader. Do not put separate shrink algorithms in the CLI handlers. Existing same/larger reconstruction continues working unchanged while the smaller-target planner initially returns a documented unsupported result.
+Keep one transformation/reconstruction path for direct clone and DDR restore. Both provide a seekable logical disk: the composite snapshot source or verified DDR v3/v4 reader. Do not put separate shrink algorithms in the CLI handlers. Existing same/larger reconstruction continues working unchanged while the smaller-target planner initially returns a documented unsupported result.
 
 Prefer staging the source into a disposable logical disk and using mature filesystem tools on that copy. The staging disk may be sparse/dynamically allocated but must retain the original logical geometry until a filesystem-aware transformation completes. Sparse allocation alone never makes a smaller logical disk valid. Native Windows tooling and offline filesystem tooling are candidates for a separate capability prototype; no provider is selected or bundled by this document.
 
@@ -32,3 +32,9 @@ Add a planning-only typed reconstruction plan and provider capability interface 
 | Clone and DDR sources with equivalent input | Equivalent transformed layout/data via the same plan/provider/writer |
 
 Track temporary storage demand and elapsed time as first-class constraints: a safe staging workflow may need substantially more space than the final target. If the selected provider cannot meet the P2V requirement safely, evaluate a different provider or a validated file-level reconstruction that preserves Windows metadata/boot semantics rather than adding truncation heuristics.
+
+## 2026-12-17 — Implemented geometry only
+
+Run diskdump plan-ddr backup.ddr --size 75GiB. Full verification precedes layout inspection. The typed estimate accepts a seekable source and has no destination handle. Only archive input is exposed. GPT with 512-byte sectors and a smaller sector-aligned capacity is required. Keep partition starts and the original reserved GPT suffix. If the final partition extends beyond the new usable range, round the new exclusive end down to a MiB boundary and require an NTFS boot signature. Reject layouts requiring removal or relocation of a partition. A signature does not validate a filesystem or establish its role. Never interpret the last partition as necessarily the Windows OS partition.
+
+UNPROVEN and exit 0 mean the geometry calculation succeeded. No GPT is written or regenerated. Partition roles, encryption, NTFS minimum, operating margin, temporary physical space and boot dependencies remain unvalidated. Next validate partition roles and a provider on disposable staging only. Physical clone and restore still reject smaller targets.

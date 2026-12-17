@@ -9,6 +9,7 @@ mod smart;
 mod engine;
 mod sparse;
 mod clone;
+mod migration;
 mod disk_image;
 mod virtual_disk;
 mod cli_help;
@@ -33,6 +34,13 @@ enum Command {
     Reindex { image:PathBuf, destination:PathBuf, #[arg(long,default_value_t=0)] threads:usize },
     /// List DDR partitions (v4 checks index and accessed blocks)
     Partitions { image:PathBuf },
+    /// Verify a whole-disk DDR and estimate smaller GPT geometry only (no writes)
+    PlanDdr {
+        image: PathBuf,
+        /// Proposed capacity, e.g. 75GiB
+        #[arg(long)]
+        size: String,
+    },
     /// List an NTFS directory without mounting (v4 checks accessed blocks)
     Ls { image:PathBuf, #[arg(default_value="/")] path:String, #[arg(long)] partition:Option<usize> },
     /// Extract one NTFS file without overwriting (v4 checks accessed blocks)
@@ -272,6 +280,7 @@ fn main() -> Result<()> {
     match Cli::parse().cmd {
         Command::Reindex{image,destination,threads}=>disk_image::reindex(&image,&destination,&engine::Engine::new(3,threads)?),
         Command::Partitions{image}=>recover::run(&image,None,None,None),
+        Command::PlanDdr{image,size}=>migration::report(&image,analysis::parse_size(&size)?),
         Command::Ls{image,path,partition}=>recover::run(&image,partition,Some(&path),None),
         Command::Cp{image,path,destination,partition}=>recover::run(&image,partition,Some(&path),Some(&destination)),
         Command::List => list_disks(),

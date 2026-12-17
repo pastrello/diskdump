@@ -1,6 +1,6 @@
 # DiskDump — project state / Codex handoff
 
-2026-12-17 — Direct DDR v4 capture, VSS cleanup, two full integrity checks, indexed browsing and same-size restore dry-run passed. After separate authorization the operator reported successful restoration and normal Windows boot in a VM. Confirm sole-disk boot and network isolation. Restore transcript and final offline state were not supplied. See docs/LAB-TESTS.md. Larger destinations remain synthetic-only for v4.
+2026-12-17 — Direct DDR v4 capture, VSS cleanup, two full integrity checks, indexed browsing and same-size restore dry-run passed. After separate authorization the operator reported successful restoration and normal Windows boot in a VM. Operator confirmed sole-disk boot and network isolation. Restore transcript and final offline state were not supplied. See docs/LAB-TESTS.md. Larger destinations remain synthetic-only for v4.
 
 2026-12-14 — DDR v4 selective reading cycle closed on feat/0.4.3-capture-expansion. Operator accepted reindex, ls and single-file cp. Local synthetic verification and extraction matched expected bytes with intact, missing and damaged indexes (see docs/LAB-TESTS.md). Real-file hash comparison and real timings were not reported. Direct v4 capture, restore and isolated boot remain open. Differential and incremental backups are future roadmap items only. No release change.
 
@@ -95,3 +95,5 @@ Operator VHD capture passed with QEMU 11.1.4 in 22m24s including comparison and 
 2026-12-14 — Operator confirmed successful v3 to v4 reindex, ls and single-file cp on a real Windows backup. See docs/LAB-TESTS.md. Next compare extracted file hashes across versions, then validate direct v4 capture and verify with separate VSS authorization. Full v4 restore and isolated boot remain pending.
 
 2026-12-15 — Direct DDR v4 recovery cycle started. See docs/LAB-TESTS.md. Local Windows 46/46 after rerunning outside the restricted sandbox (four initial failures). Release build passed, Clippy warnings and existing formatting debt remain. Test-only change, retain the operator-tested binary. Await fresh VM inventory before choosing any disk or requesting VSS authorization. No snapshot or physical restore performed.
+
+2026-12-17 — codex/smaller-disk-plan adds read-only plan-ddr. See docs/SMALLER-DISKS.md. No execution path for smaller targets. Local Windows 48/48 and release build passed. Existing formatting and Clippy debt remain. Lab binary diskdump-plan.exe SHA-256 887A8AF18AEF8B57FE8A3918CED3CF08A0EBE0D3323B12A965F0928CF4199ED8. Next request a 75 GiB geometry estimate on the verified 80 GiB archive. No new snapshot needed.

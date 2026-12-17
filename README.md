@@ -90,3 +90,9 @@ Add --partition 3 to ls or cp to select partition 3 when there are multiple NTFS
 ## Fast recovery in the 0.4.3 development build
 
 New Windows online whole-disk DDR captures use v4. Older binaries cannot read it. Keep legacy backups. Run **diskdump reindex old.ddr new.ddr** to upgrade a verified v3 or rebuild a v4 index in a new file without recompression. No in-place changes. Allow space for another backup. Missing or damaged v4 indexes trigger a warning and full sequential verification before recovery. See [DDR v4](docs/DDR4-DRAFT.md).
+
+### Read-only smaller disk estimate (development)
+
+    diskdump plan-ddr backup.ddr --size 75GiB
+
+Fully verifies a v3/v4 disk archive and estimates the last partition reduction for a smaller GPT disk. UNPROVEN means geometry only. No target, VSS or filesystem changes. See [limits](docs/SMALLER-DISKS.md). Existing Windows plan diskN --size remains available.

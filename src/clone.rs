@@ -15,7 +15,7 @@ fn valid_header(b:&[u8])->Result<()>{
     ensure!(crc(&h)==stored,"GPT header CRC mismatch");Ok(())
 }
 fn fix_crc(b:&mut [u8]){let n=u32at(b,12) as usize;put32(b,16,0);let c=crc(&b[..n]);put32(b,16,c);}
-pub struct Layout {pub partitions:Vec<(usize,u64,u64)>,pub patches:Vec<(u64,Vec<u8>)>,pub kind:&'static str}
+pub struct Layout {pub partitions:Vec<(usize,u64,u64)>,pub patches:Vec<(u64,Vec<u8>)>,pub kind:&'static str,pub source_gpt_tail:u64}
 pub fn layout(r:&mut (impl Read+Seek),source:u64,target:u64,sector:u64)->Result<Layout>{
     ensure!(matches!(sector,512|4096) && source%sector==0 && target%sector==0 && source>=sector*128 && target>=source,"unsupported disk geometry or smaller target");
     let mut partitions=Vec::new();
@@ -33,7 +33,7 @@ pub fn layout(r:&mut (impl Read+Seek),source:u64,target:u64,sector:u64)->Result<
             println!("MBR partition {}: LBA {first}, sectors {len}, type {typ:02x}",i+1);
         }
         spans.sort_unstable();ensure!(!spans.is_empty() && spans.windows(2).all(|p|p[0].1<=p[1].0),"empty or overlapping MBR partitions");
-        return Ok(Layout{partitions,patches:vec![],kind:"MBR"});
+        return Ok(Layout{partitions,patches:vec![],kind:"MBR",source_gpt_tail:0});
     }
     ensure!(protective==1 && (0..4).all(|i|matches!(mbr[446+i*16+4],0|0xee)),"hybrid GPT unsupported");
     let mut primary=read_at(r,sector,sector as usize)?;
@@ -58,7 +58,8 @@ pub fn layout(r:&mut (impl Read+Seek),source:u64,target:u64,sector:u64)->Result<
         spans.push((a,b));partitions.push((i+1,a*sector,(b-a+1)*sector));println!("GPT partition {}: LBA {a}..{b}",i+1);
     }
     spans.sort_unstable();ensure!(!spans.is_empty() && spans.windows(2).all(|p|p[0].1<p[1].0),"empty or overlapping GPT partitions");
-    if source==target{return Ok(Layout{partitions,patches:vec![],kind:"GPT"});}
+    let source_gpt_tail=(old_last-last)*sector;
+    if source==target{return Ok(Layout{partitions,patches:vec![],kind:"GPT",source_gpt_tail});}
     let new_table=new_last-table_sectors;
     ensure!(new_table>=old_last+1,"larger target must have enough room for nonoverlapping backup GPT");
     let new_usable=new_table-1;
@@ -67,7 +68,7 @@ pub fn layout(r:&mut (impl Read+Seek),source:u64,target:u64,sector:u64)->Result<
     let p=(0..4).find(|i|mbr[446+i*16+4]==0xee).unwrap();
     put32(&mut mbr,446+p*16+12,new_last.min(u32::MAX as u64) as u32);
     // Clear old backup GPT, only outside the source usable range.
-    Ok(Layout{partitions,kind:"GPT",patches:vec![(0,mbr),(sector,primary),(b_lba*sector,vec![0;(table_sectors*sector+sector) as usize]),(new_table*sector,table),(new_last*sector,backup)]})
+    Ok(Layout{partitions,kind:"GPT",source_gpt_tail,patches:vec![(0,mbr),(sector,primary),(b_lba*sector,vec![0;(table_sectors*sector+sector) as usize]),(new_table*sector,table),(new_last*sector,backup)]})
 }
 pub fn transfer(src:&mut (impl Read+Seek+Send),dst:&mut (impl Read+Write+Seek),size:u64,target:u64,sector:u64,plan:&Layout)->Result<()>{
     let mut pos=0;let mut next=0;let mut hash=blake3::Hasher::new();

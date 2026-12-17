@@ -142,4 +142,4 @@ Commit 63c6c3e passed [CI](https://github.com/pastrello/diskdump/actions/runs/49
 
 Updated inventory identified a distinct 80 GiB GPT target with a reserved partition and 512-byte logical and physical sectors. The dry-run for windows-full-043-v4.ddr verified data and index in 5m00s, recognized all three GPT partitions and exited 0 without writing. The operator separately authorized the overwrite and subsequently reported successful tests and normal Windows startup from the restored disk in a VM.
 
-The supplied exit code belongs to the dry-run. The actual restore log, readback timing and offline state before detachment were not supplied. Sole-disk boot and network isolation await explicit confirmation. This result covers equal capacity only.
+The supplied exit code belongs to the dry-run. The actual restore log, readback timing and offline state before detachment were not supplied. The operator subsequently confirmed sole-disk boot and isolation from production networks. This result covers equal capacity only.

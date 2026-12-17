@@ -1,6 +1,6 @@
 use anyhow::{ensure, Context, Result};
 
-fn parse_size(s: &str) -> Result<u64> {
+pub(crate) fn parse_size(s: &str) -> Result<u64> {
     let s=s.trim();
     let i=s.find(|c:char|!c.is_ascii_digit()).unwrap_or(s.len());
     let n:u64=s[..i].parse().context("size must be an integer followed by B, GB, GiB, TB or TiB")?;
