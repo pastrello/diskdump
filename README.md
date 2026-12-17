@@ -77,6 +77,8 @@ For supported Windows GPT system disks, dump to VHDX/VHD with --online --smart n
 
 ## Selective NTFS recovery (0.4.3 development)
 
+The Windows lab operator reported normal Windows boot in a VM after restoring an 80 GiB DDR v4 image to an equal-sized virtual disk. See [test scope and limitations](docs/LAB-TESTS.md).
+
 Use a trusted local DDR v2 volume or DDR v3/v4 disk. No QEMU, driver, snapshot or virtual disk is needed. V2 and v3 verify the entire archive before browsing. V4 checks its index and accessed blocks. Run verify for a full scan. Use a separate argument for the path inside the backup.
 
     diskdump partitions backup.ddr

@@ -137,3 +137,9 @@ Inventory matched the expected binary hash. The operator captured an 85,899,345,
 The integrated data and index check took 4m55s. The dump completed in 16m31s with exit code 0. Standalone verify independently passed in 4m53s with exit code 0. The resulting windows-full-043-v4.ddr measured 36,007,487,954 bytes. Indexed partitions showed three GPT partitions with NTFS on partition 3. Indexed ls /Users returned entries without fallback. No physical restore or boot was reported for this archive.
 
 Commit 63c6c3e passed [CI](https://github.com/pastrello/diskdump/actions/runs/49570487617) on Windows (46 tests) and Linux (39 tests) and [Full portable smoke](https://github.com/pastrello/diskdump/actions/runs/49570487718) with QEMU 11.1.4.
+
+### 2026-12-17 — DDR v4 equal-size restore and VM boot
+
+Updated inventory identified a distinct 80 GiB GPT target with a reserved partition and 512-byte logical and physical sectors. The dry-run for windows-full-043-v4.ddr verified data and index in 5m00s, recognized all three GPT partitions and exited 0 without writing. The operator separately authorized the overwrite and subsequently reported successful tests and normal Windows startup from the restored disk in a VM.
+
+The supplied exit code belongs to the dry-run. The actual restore log, readback timing and offline state before detachment were not supplied. Sole-disk boot and network isolation await explicit confirmation. This result covers equal capacity only.
